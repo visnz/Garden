@@ -13,9 +13,11 @@ from threading import RLock
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from garden_eval.api import OpenAICompatibleProvider, chat_body, encode, get_model, redact
-from garden_eval.profiles import PROFILE_ID, load_profiles, validate_profiles
+from garden_eval.api import OpenAICompatibleProvider, chat_body, encode, get_model, redact, request_json
+from garden_eval.profiles import PROFILE_ID, check_endpoint, load_profiles, validate_profiles
 from garden_eval.runner import MockProvider, check_call, unpack
+
+from .diagnostics import response_metadata
 
 
 def utc():
@@ -35,6 +37,20 @@ def model_id_for(provider, endpoint, model_id):
             and model_id.casefold() in {"deepseek-v4.1-flash", "deepseek-v4.1-flash-1017"}):
         return "deepseek-flash"
     return model_id
+
+
+def provider_input(provider_id, obj):
+    if provider_id not in ("deepseek", "bailian", "custom"):
+        raise ValueError("供应商 ID 无效")
+    endpoint = obj.get("endpoint")
+    if type(endpoint) is not str or not 1 <= len(endpoint) <= 400:
+        raise ValueError("请填写 Base URL")
+    endpoint = endpoint.rstrip("/").removesuffix("/chat/completions").rstrip("/")
+    check_endpoint(endpoint)
+    key = obj.get("key", "")
+    if type(key) is not str or len(key) > 600 or any(c.isspace() for c in key):
+        raise ValueError("API Key 格式无效")
+    return endpoint, key
 
 
 HTTP_HINTS = {
@@ -159,15 +175,22 @@ class Models:
                  cache INTEGER, reasoning INTEGER, seconds REAL
             )""")
             columns = {row[1] for row in db.execute("PRAGMA table_info(usage)")}
-            for column, sql_type in (("provider", "TEXT"), ("model_id", "TEXT"), ("http_status", "INTEGER")):
+            for column, sql_type in (("provider", "TEXT"), ("model_id", "TEXT"), ("http_status", "INTEGER"),
+                                     ("diagnostic", "TEXT")):
                 if column not in columns:
                     db.execute(f"ALTER TABLE usage ADD COLUMN {column} {sql_type}")
 
     def public(self):
         with self.lock:
-            key_ids = set(self.vault.read())
-            return {"providers": {id_: {"endpoint": value["base_url"], "region": value["region"],
-                                        "has_key": id_ in key_ids} for id_, value in self.config["providers"].items()},
+            providers = {}
+            for id_, value in self.config["providers"].items():
+                endpoint = value["base_url"]
+                try:
+                    has_key = bool(self.vault.bound_key(id_, endpoint))
+                except (ValueError, OSError):
+                    has_key = False
+                providers[id_] = {"endpoint": endpoint, "region": value["region"], "has_key": has_key}
+            return {"providers": providers,
                     "models": [{"id": key, "provider": model["provider"], "model_id": model["model_id"],
                                 "json_mode": "json_object" in model["capabilities"]}
                                for key, model in self.config["models"].items()],
@@ -176,32 +199,29 @@ class Models:
     def save(self, obj):
         with self.lock:
             config = deepcopy(self.config)
-            self.update_provider(config, obj.get("provider"), obj)
+            provider_id = obj.get("provider")
+            key = self.update_provider(config, provider_id, obj)
+            if key:
+                self.vault.put(provider_id, config["providers"][provider_id]["base_url"], key)
             settings = {**self.settings, "profiles": config}
             atomic_text(self.file, encode(settings))
             self.config, self.settings = config, settings
             return self.public()
 
     def update_provider(self, config, provider_id, obj):
-        if provider_id not in ("deepseek", "bailian", "custom"):
-            raise ValueError("供应商 ID 无效")
-        endpoint = obj.get("endpoint")
+        endpoint, api_key = provider_input(provider_id, obj)
         profile_id = obj.get("profile_id")
         model_id = obj.get("model_id")
-        if (type(endpoint) is not str or not 1 <= len(endpoint) <= 400
-                or type(profile_id) is not str or not PROFILE_ID.fullmatch(profile_id)
-                or profile_id == "mock" or len(profile_id) > 60
-                or type(model_id) is not str or not 1 <= len(model_id.strip()) <= 150):
-            raise ValueError("请填写服务地址、模型标识和本地档位名称")
-        endpoint = endpoint.rstrip("/")
+        if (type(profile_id) is not str or not PROFILE_ID.fullmatch(profile_id)
+                or profile_id == "mock" or len(profile_id) > 60):
+            raise ValueError("档位名称须以小写字母开头，可以包含小写字母、数字、短横线或下划线，且不能是 mock")
+        if type(model_id) is not str or not 1 <= len(model_id.strip()) <= 150:
+            raise ValueError("请填写供应商提供的模型 ID")
         model_id = model_id_for(provider_id, endpoint, model_id.strip())
         original = config["models"].get(profile_id)
         if original and original["provider"] != provider_id:
             raise ValueError("这个档位已属于另一供应商")
         old = config["providers"].get(provider_id, {})
-        api_key = obj.get("key", "")
-        if type(api_key) is not str or len(api_key) > 600 or any(c.isspace() for c in api_key):
-            raise ValueError("API Key 格式无效")
         if old and old["base_url"] != endpoint and provider_id in self.vault.read() and not api_key:
             raise ValueError("接入地址已变化，请提供与新地址对应的 API Key")
         config["providers"][provider_id] = {**({"region": "自定义", "api_key_env": "GARDEN_WEB_CUSTOM"} if not old else old),
@@ -220,8 +240,26 @@ class Models:
             model["capabilities"] = capabilities + (["json_object"] if obj["json_mode"] else [])
         config["models"][profile_id] = model
         validate_profiles(config, require_prices=False)
-        if api_key:
-            self.vault.put(provider_id, endpoint, api_key)
+        return api_key
+
+    def catalog(self, obj):
+        provider_id = obj.get("provider")
+        endpoint, supplied = provider_input(provider_id, obj)
+        with self.lock:
+            saved = self.config["providers"].get(provider_id, {})
+            path = (saved.get("models_path") if saved.get("base_url") == endpoint else None) or "/models"
+            key = self.connection_key(provider_id, endpoint, supplied)
+        result = request_json({"base_url": endpoint}, key, path, timeout=12)
+        status, body = result["status"], result.get("body")
+        manual = "可手动填写供应商提供的模型 ID。"
+        if status is None or not 200 <= status < 300:
+            raise ValueError(f"获取模型列表失败。{failure_detail(result, result, key)}。{manual}")
+        entries = body.get("data") if isinstance(body, dict) else None
+        if not isinstance(entries, list):
+            raise ValueError(f"网关没有返回标准模型列表。{manual}")
+        ids = (item.get("id") for item in entries if isinstance(item, dict))
+        return sorted({value for value in ids if isinstance(value, str) and 1 <= len(value) <= 150
+                       and value == value.strip() and value.isprintable() and key not in value})
 
     def choose(self, replay, task):
         return replay.state["routes"].get(task, "mock")
@@ -241,12 +279,24 @@ class Models:
                 "cached": sum(row[3] or 0 for row in real),
                 "unknown": sum(row[1] is None or row[2] is None for row in real)}
 
-    def trace(self, world):
+    def trace(self, world=None):
         with closing(sqlite3.connect(self.db)) as db:
             db.row_factory = sqlite3.Row
-            rows = db.execute("""SELECT stamp,job,model AS profile,provider,model_id,http_status,outcome,input,output,cache,seconds
-                                 FROM usage WHERE job GLOB ? ORDER BY stamp DESC LIMIT 60""", (world + ":*",))
+            rows = db.execute("""SELECT stamp,job,model AS profile,provider,model_id,http_status,outcome,input,output,
+                                        cache,reasoning,seconds,diagnostic
+                                 FROM usage WHERE (? IS NULL OR job GLOB ?) ORDER BY stamp DESC LIMIT ?""",
+                              (world, (world or "") + ":*", 60 if world is not None else 120))
             return [dict(row) for row in rows]
+
+    def calls_for(self, jobs):
+        if not jobs:
+            return {}
+        placeholders = ",".join("?" for _ in jobs)
+        with closing(sqlite3.connect(self.db)) as db:
+            db.row_factory = sqlite3.Row
+            rows = db.execute(f"""SELECT job,model AS profile,provider,model_id,http_status,outcome,input,output,cache
+                                  FROM usage WHERE job IN ({placeholders})""", tuple(jobs))
+            return {row["job"]: {**dict(row), "role": row["job"].rsplit(":", 1)[1]} for row in rows}
 
     def context_budget(self, profile, output=512):
         if profile == "mock":
@@ -254,7 +304,21 @@ class Models:
         with self.lock:
             return input_budget(self.config["models"][profile], output)
 
-    def call(self, profile, conversation, job, *, consent=False, automated=False, output=512, structured=True):
+    def connection_key(self, provider_id, endpoint, key=""):
+        key = key or self.vault.bound_key(provider_id, endpoint)
+        if not key:
+            raise ValueError("当前 Base URL 缺少可用 API Key。请在模型接入填写此地址对应的 Key。")
+        return key
+
+    def connection(self, config, profile, key=""):
+        if type(profile) is not str or profile not in config["models"]:
+            raise ValueError("找不到指定模型档位")
+        provider, model = get_model(config, profile)
+        return provider, model, self.connection_key(model["provider"], provider["base_url"], key)
+
+    def call(self, profile, conversation, job, *, consent=False, automated=False, output=512, structured=True,
+             connection=None):
+        prompt_bytes = len(encode(conversation).encode("utf-8"))
         with self.lock:
             is_mock = profile == "mock"
             if is_mock:
@@ -263,23 +327,21 @@ class Models:
             else:
                 if automated or not consent:
                     raise ValueError("真实模型目前只支持已确认的手动调用")
-                if profile not in self.config["models"]:
-                    raise ValueError("找不到指定模型档位")
-                provider, model = get_model(self.config, profile)
-                key = self.vault.bound_key(model["provider"], provider["base_url"])
-                if not key:
-                    raise ValueError("当前地址缺少可用 API Key")
-                if len(encode(conversation).encode("utf-8")) > input_budget(model, output):
+                provider, model, key = connection or self.connection(self.config, profile)
+                if prompt_bytes > input_budget(model, output):
                     raise ValueError("本轮上下文超过模型限额")
                 body = chat_body(provider, model, conversation, structured, output)
+            diagnostic = {"prompt_bytes": prompt_bytes, "structured": structured,
+                          "json_mode": "response_format" in body, "automated": automated,
+                          "output_limit": min(output, model["max_output"]) if not is_mock else None}
             stamp = utc().isoformat()
             with closing(sqlite3.connect(self.db)) as db, db:
                 db.execute("BEGIN IMMEDIATE")
                 if db.execute("SELECT 1 FROM usage WHERE job=?", (job,)).fetchone():
                     raise ValueError("已有此请求记录，请先查看历史")
-                db.execute("INSERT INTO usage(stamp,job,model,reserved,provider,model_id) VALUES (?,?,?,?,?,?)",
+                db.execute("INSERT INTO usage(stamp,job,model,reserved,provider,model_id,diagnostic) VALUES (?,?,?,?,?,?,?)",
                            (stamp, job, profile, "0", "mock" if is_mock else model["provider"],
-                            "Mock" if is_mock else model["model_id"]))
+                            "Mock" if is_mock else model["model_id"], encode(diagnostic)))
         try:
             transport = self.mock if is_mock else self.adapter
             raw = transport.complete(provider, key, body, model.get("timeout_seconds", 30))
@@ -290,19 +352,42 @@ class Models:
         usage = result["usage"]
         status = result["status"]
         error = result.get("error") or status is None or not 200 <= status < 300
+        diagnostic.update(response_metadata(result, structured))
         with closing(sqlite3.connect(self.db)) as db, db:
-            db.execute("""UPDATE usage SET amount=?,outcome=?,input=?,output=?,cache=?,reasoning=?,seconds=?,http_status=?
+            db.execute("""UPDATE usage SET amount=?,outcome=?,input=?,output=?,cache=?,reasoning=?,seconds=?,http_status=?,diagnostic=?
                           WHERE job=?""",
                        ("0" if is_mock else None, "error" if error else "ok", usage["input"],
-                        usage["output"], usage["hit"], usage["reasoning"], result["seconds"], status, job))
+                        usage["output"], usage["hit"], usage["reasoning"], result["seconds"], status, encode(diagnostic), job))
         if error:
             raise ValueError(f"{profile} · {failure_detail(raw, result, key)}")
         return result["content"]
 
-    def check(self, profile, *, consent=False):
-        mock = profile == "mock"
-        conversation = check_call() if mock else [{"role": "user", "content": "Reply with OK."}]
-        self.call(profile, conversation, "check-" + uuid4().hex, consent=consent,
-                  output=32, structured=False)
-        model_id = "Mock" if mock else self.config["models"][profile]["model_id"]
+    def check(self, profile, *, draft=None, consent=False):
+        mock = draft is None and profile == "mock"
+        if not mock and not consent:
+            raise ValueError("真实模型目前只支持已确认的手动调用")
+        with self.lock:
+            connection = None
+            if draft is not None:
+                if type(draft) is not dict:
+                    raise ValueError("接入表单内容无效")
+                config = deepcopy(self.config)
+                key = self.update_provider(config, draft.get("provider"), draft)
+                profile = draft["profile_id"]
+                connection = self.connection(config, profile, key)
+            elif not mock:
+                connection = self.connection(self.config, profile)
+            model = connection[1] if connection else {}
+            model_id = model.get("model_id", "Mock")
+            structured = mock or "json_object" in model["capabilities"]
+        conversation = check_call() if structured else [{"role": "user", "content": "Reply with OK."}]
+        result = self.call(profile, conversation, "check-" + uuid4().hex, consent=consent,
+                           output=32, structured=structured, connection=connection)
+        if structured:
+            try:
+                valid = isinstance(json.loads(result), dict)
+            except (ValueError, RecursionError):
+                valid = False
+            if not valid:
+                raise ValueError("接口已响应，但没有返回 JSON 对象。若供应商不支持 JSON 模式，请取消勾选后重试。")
         return {"ok": True, "model_id": model_id, "usage": self.usage()}

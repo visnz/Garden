@@ -1,6 +1,7 @@
 """Durable uncommitted RP requests, isolated from the story event stream."""
 
 import json
+from datetime import datetime, timezone
 
 from garden_engine.definitions import checksum
 from garden_engine.world import PLAYER_RP_LIMIT
@@ -28,6 +29,14 @@ class TurnQueue:
                 digest TEXT NOT NULL, PRIMARY KEY (owner, world, job),
                 FOREIGN KEY (owner, world) REFERENCES worlds(owner, world)
             )""")
+            db.execute("""CREATE TABLE IF NOT EXISTS rp_failures (
+                owner TEXT NOT NULL, world TEXT NOT NULL, job TEXT NOT NULL,
+                stamp TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+                error TEXT NOT NULL, PRIMARY KEY (owner, world, job),
+                FOREIGN KEY (owner, world) REFERENCES worlds(owner, world)
+            )""")
+            db.execute("""INSERT OR IGNORE INTO rp_failures(owner,world,job,stamp,error)
+                          SELECT owner,world,job,NULL,error FROM queued_rp WHERE error IS NOT NULL""")
 
     @staticmethod
     def has_receipt(db, owner, world, job, digest):
@@ -81,10 +90,11 @@ class TurnQueue:
 
     def visible(self, owner, world):
         with self.store.connect() as db:
-            rows = db.execute("""SELECT job,text,error,lease FROM queued_rp
+            rows = db.execute("""SELECT job,text,error,lease,opened FROM queued_rp
                                  WHERE owner=? AND world=? ORDER BY due, rowid""", (owner, world))
-            return [{"job": job, "text": text, "error": error, "running": lease > 0 and error is None}
-                    for job, text, error, lease in rows]
+            return [{"job": job, "text": text, "error": error, "running": lease > 0 and error is None,
+                     "message_at": datetime.fromtimestamp(opened, timezone.utc).isoformat() if opened is not None else None}
+                    for job, text, error, lease, opened in rows]
 
     def ready(self, owner, now):
         with self.store.connect() as db:
@@ -100,21 +110,39 @@ class TurnQueue:
                                  (now + 600, *key, now, now)).rowcount
             if not claimed:
                 return None
-            text, routes = db.execute("SELECT text,routes FROM queued_rp WHERE owner=? AND world=? AND job=?",
-                                      key).fetchone()
-            return text, json.loads(routes)
+            text, routes, opened = db.execute(
+                "SELECT text,routes,opened FROM queued_rp WHERE owner=? AND world=? AND job=?", key).fetchone()
+            return text, json.loads(routes), datetime.fromtimestamp(opened, timezone.utc) if opened is not None else None
 
     def finish(self, owner, world, job, error=None, *, next_at=None):
         with self.store.connect(write=True) as db:
             key = (owner, world, job)
             if error:
+                db.execute("INSERT OR IGNORE INTO rp_failures(owner,world,job,error) VALUES (?,?,?,?)",
+                           (*key, error[:300]))
                 db.execute("UPDATE queued_rp SET error=?, lease=0 WHERE owner=? AND world=? AND job=?",
                            (error[:300], *key))
             else:
-                db.execute("DELETE FROM queued_rp WHERE owner=? AND world=? AND job=?", key)
+                self.clear(db, *key)
             if next_at is not None:
                 db.execute("""UPDATE queued_rp SET due=MAX(due,?) WHERE owner=? AND world=?
                               AND error IS NULL AND lease=0""", (next_at, owner, world))
+
+    def failed_text(self, db, owner, world, job):
+        row = db.execute("""SELECT text FROM queued_rp WHERE owner=? AND world=? AND job=?
+                            AND error IS NOT NULL AND lease=0""", (owner, world, job)).fetchone()
+        if row is None:
+            raise ValueError("这条消息已处理，请刷新查看。")
+        return row[0]
+
+    def failures(self, owner, world):
+        with self.store.connect() as db:
+            rows = db.execute("""SELECT job,stamp,error FROM rp_failures
+                                  WHERE owner=? AND world=? ORDER BY rowid DESC LIMIT 60""", (owner, world))
+            return {job: {"stamp": stamp, "error": error} for job, stamp, error in rows}
+
+    def clear(self, db, owner, world, job):
+        db.execute("DELETE FROM queued_rp WHERE owner=? AND world=? AND job=?", (owner, world, job))
 
     def discard(self, owner, world, job):
         with self.store.connect(write=True) as db:
@@ -122,6 +150,6 @@ class TurnQueue:
             row = db.execute("SELECT text FROM queued_rp WHERE owner=? AND world=? AND job=? AND lease=0", key).fetchone()
             if row is None:
                 return None
-            db.execute("DELETE FROM queued_rp WHERE owner=? AND world=? AND job=?", key)
+            self.clear(db, *key)
             db.execute("DELETE FROM rp_receipts WHERE owner=? AND world=? AND batch=?", key)
             return row[0]

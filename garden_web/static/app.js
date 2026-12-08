@@ -29,7 +29,14 @@ const narrowScreen = window.matchMedia("(max-width:720px)");
 const relativeFormat = new Intl.RelativeTimeFormat("zh-CN");
 const publicFields = {identity: "身份", gender: "性别", intro: "简介"};
 const providerNames = {mock: "离线 Mock", deepseek: "DeepSeek API", bailian: "阿里云百炼 API", custom: "自定义 API"};
-const roleNames = {character: "角色", world: "世界"};
+const roleNames = {character: "角色", support: "同场角色", world: "世界"};
+let liveReveals = new Map();
+const bubblePalette = [
+  ["冰蓝", "#eaf5ff"], ["雾紫", "#f0ebf8"], ["薄荷", "#e8f3ef"], ["浅杏", "#faf0e3"],
+  ["淡粉", "#faedf2"], ["浅湖", "#e6f3f5"], ["浅青", "#ecf2e7"], ["云灰", "#eef0f5"],
+];
+const bubbleHex = /^#[0-9a-f]{6}$/i;
+let bubbleEditor = null;
 
 function readPref(storage, key) {
   try {
@@ -49,6 +56,10 @@ function writePref(storage, key, value) {
 
 state.relativeTime = readPref("localStorage", "garden-relative-time") === true;
 $("relative-time").setAttribute("aria-pressed", String(state.relativeTime));
+$("confirm-model-calls").checked = readPref("localStorage", "garden-confirm-model-calls") === true;
+$("confirm-model-calls").addEventListener("change", event => {
+  writePref("localStorage", "garden-confirm-model-calls", event.currentTarget.checked);
+});
 
 let hintTarget = null;
 let hintPinned = false;
@@ -122,19 +133,52 @@ function element(name, value, className) {
   return node;
 }
 
-function notice(message = "", error = false) {
-  const target = state.owner ? $("notice") : $("guest-feedback");
-  target.textContent = message;
-  target.hidden = !message;
-  target.classList.toggle("error", error);
+function notice(message, error = false, transient = !$("admin").hidden) {
+  const target = $("notifications");
+  if (target.lastElementChild?.firstElementChild.textContent === message) return;
+  const card = element("div", "", "notification notice" + (error ? " error" : ""));
+  const dismiss = element("button", "×");
+  dismiss.type = "button";
+  dismiss.setAttribute("aria-label", "关闭通知");
+  card.append(element("p", message), dismiss);
+  target.append(card);
+  $("clear-notifications").hidden = false;
+  target.scrollTop = target.scrollHeight;
+  const remove = () => {
+    card.remove();
+    $("clear-notifications").hidden = !target.children.length;
+  };
+  if (transient) window.setTimeout(remove, 5500);
+  dismiss.addEventListener("click", remove);
 }
 
-async function api(path, body) {
-  const response = await fetch("/api/" + path, body === undefined ? {} : {
-    method: "POST", headers: {"Content-Type": "application/json", "X-Garden-Token": state.token},
-    body: JSON.stringify(body),
-  });
-  const result = await response.json();
+$("clear-notifications").addEventListener("click", () => {
+  $("notifications").replaceChildren();
+  $("clear-notifications").hidden = true;
+});
+
+async function api(path, body, refreshed = false) {
+  const token = state.token;
+  let response, result;
+  try {
+    response = await fetch("/api/" + path, body === undefined ? {} : {
+      method: "POST", headers: {"Content-Type": "application/json", "X-Garden-Token": token},
+      body: JSON.stringify(body),
+    });
+    result = await response.json();
+  } catch (error) {
+    if (error instanceof TypeError) throw new Error("暂时连不上 Garden，可能正在重启。稍等片刻再试。");
+    throw error;
+  }
+  if (response.status === 403 && result.code === "stale_token" && body !== undefined && !refreshed) {
+    const initial = await api("init");
+    if (state.owner && !initial.owner) throw new Error("本机登录已过期。请先重新登录，或复制草稿后刷新页面。");
+    if (initial.token && initial.token !== token) {
+      state.token = initial.token;
+      // This response is sent before any operation is dispatched, so the request is safe to repeat once.
+      return api(path, body, true);
+    }
+  }
   if (!response.ok) {
     if (response.status === 401 && state.owner) window.location.reload();
     throw new Error(result.error ?? "请求失败");
@@ -146,7 +190,6 @@ async function operation(button, action) {
   if (state.busy) return;
   state.busy = true;
   if (button) button.disabled = true;
-  notice();
   try {
     await action();
   } catch (error) {
@@ -185,11 +228,11 @@ function updateClock() {
   if (!save || $("play").hidden) return;
   const now = liveClock(save);
   const display = formatTime(now) + " · " + labels[save.lifecycle];
-  if ($("clock").textContent === display) return;
-  $("clock").textContent = display;
+  if ($("clock").textContent !== display) $("clock").textContent = display;
   if (!state.relativeTime) return;
-  for (const time of $("entries").querySelectorAll("time")) {
-    const value = storyTime(new Date(time.dateTime), now);
+  const realNow = Date.now();
+  for (const time of $("story-scroll").querySelectorAll("time")) {
+    const value = storyTime(new Date(time.dateTime), time.dataset.messageAt ? realNow : now);
     if (time.textContent !== value) time.textContent = value;
   }
 }
@@ -197,14 +240,17 @@ function updateClock() {
 function updateControls() {
   const save = state.save;
   const inactive = !save || save.lifecycle !== "active";
+  $("save-settings").disabled = !save || state.busy;
   $("advance").disabled = inactive || state.busy;
   $("send").disabled = !save || state.busy || !$("message").value.trim();
+  $("write-note").disabled = $("send").disabled;
   $("message").readOnly = state.busy;
   $("lifecycle").disabled = !save || save.lifecycle === "archived" || state.busy;
   $("lifecycle").textContent = save?.lifecycle === "sleeping" ? "唤醒存档" : save?.lifecycle === "archived" ? "已归档" : "休眠存档";
   const shared = state.worlds.find(world => world.world === state.shared);
   $("shared-world").textContent = shared ? "当前公开 · " + shared.name : "尚未开放存档。";
-  $("share-current").disabled = !save || save.world === state.shared || state.busy;
+  const shareWorld = $("share-world").value;
+  $("share-current").disabled = !shareWorld || shareWorld === state.shared || state.busy;
   $("stop-sharing").hidden = !state.shared;
   const activeInvite = state.inviteUntil > Date.now();
   $("create-invite").textContent = activeInvite ? "重新生成本机测试邀请" : "生成本机测试邀请";
@@ -231,6 +277,10 @@ function renderWorlds() {
     button.addEventListener("click", () => operation(button, () => choose(world.world)));
     return button;
   }));
+  const picker = $("share-world");
+  const chosen = picker.value || state.shared;
+  picker.replaceChildren(...state.worlds.map(world => new Option(world.name, world.world)));
+  if (state.worlds.some(world => world.world === chosen)) picker.value = chosen;
 }
 
 function renderStory(scroll = "preserve") {
@@ -243,9 +293,6 @@ function renderStory(scroll = "preserve") {
   $("empty").hidden = Boolean(save);
   $("story").hidden = !save;
   $("save-actions").hidden = !save;
-  $("route-panel").hidden = !save;
-  $("trace-panel").hidden = !save;
-  $("narration-panel").hidden = !save;
   if (!save) return;
   $("title").textContent = save.name;
   $("cast").textContent = save.characters.join("、");
@@ -264,6 +311,11 @@ function renderStory(scroll = "preserve") {
   const events = state.view === "featured" ? (save.featured.length ? save.featured : save.history.slice(-4)) : save.history;
   const entries = [];
   const anchored = new Map();
+  const notes = new Map();
+  for (const note of save.notes ?? []) {
+    if (!notes.has(note.after)) notes.set(note.after, []);
+    notes.get(note.after).push(noteRow(note));
+  }
   const visible = new Set(events.map(event => event.id));
   for (const turn of state.ooc) {
     const anchor = visible.has(turn.after) || !turn.after ? turn.after : events.at(-1)?.id;
@@ -279,12 +331,14 @@ function renderStory(scroll = "preserve") {
       entries.push(element("li", dayFormat.format(date), "journal-day"));
       day = localDay;
     }
-    entries.push(recordRow(event, true), ...(anchored.get(event.id) ?? []));
+    entries.push(recordRow(event, true), ...(notes.get(event.id) ?? []), ...(anchored.get(event.id) ?? []));
   }
-  if ((state.view === "history" && !save.older) || !events.length) {
+  if (!save.opening_recorded && ((state.view === "history" && !save.older) || !events.length)) {
     const opening = element("li", "", "entry entry-opening");
-    opening.append(element("strong", "开场"), element("p", save.opening));
-    entries.unshift(opening);
+    const meta = element("div", "", "entry-meta");
+    meta.append(element("strong", "开场"), noteButton("opening"));
+    opening.append(meta, element("p", save.opening));
+    entries.unshift(opening, ...(notes.get("opening") ?? []));
   }
   $("entries").replaceChildren(...entries);
   renderPending(save.pending);
@@ -299,30 +353,112 @@ function renderStory(scroll = "preserve") {
 }
 
 function recordRow(event, compactTime = false) {
-  const category = event.kind === "rp" ? "player" : event.speaker === "世界" ? "world" : "character";
+  const isWorld = event.speaker_id ? event.speaker_id === "world" : event.speaker === "世界";
+  const category = event.kind === "rp" ? "player" : isWorld ? "world" : "character";
   const row = element("li", "", "entry entry-" + category);
-  const time = element("time", compactTime ? storyTime(new Date(event.clock), liveClock(state.save)) : formatTime(event.clock));
-  time.dateTime = event.clock;
-  time.title = formatTime(event.clock);
+  if (compactTime && category !== "world") {
+    const color = speakerColor(category === "player" ? "player" : event.speaker_id);
+    if (color) paintBubble(row, color);
+  }
+  const revealAt = compactTime ? liveReveals.get(event.id) : undefined;
+  if (revealAt > performance.now()) {
+    row.classList.add("entry-arriving");
+    row.style.animationDelay = Math.max(0, revealAt - performance.now()) + "ms";
+  }
+  const time = event.message_at ? messageTime(event.message_at, event.kind === "rp" ? "发送时间" : "回应时间", compactTime)
+    : element("time", compactTime ? storyTime(new Date(event.clock), liveClock(state.save)) : formatTime(event.clock));
+  if (!event.message_at) {
+    time.dateTime = event.clock;
+    time.title = formatTime(event.clock);
+  }
   const meta = element("div", "", "entry-meta");
   meta.append(element("strong", event.speaker), time);
-  if (compactTime) appendCallMark(meta, event.id);
+  if (compactTime) {
+    appendCallMark(meta, event.id, false, state.save.call_marks?.[event.id]);
+    meta.append(noteButton(event.id, event.clock));
+  }
   row.append(meta, element("p", event.text));
   return row;
 }
 
-function appendCallMark(container, id) {
-  const calls = state.marks.get(id);
-  if (!calls?.length) return;
-  const button = element("button", "", "call-marker");
+function messageTime(value, label, compact = true) {
+  const time = element("time", compact ? storyTime(new Date(value), Date.now()) : formatTime(value));
+  time.dateTime = value;
+  time.dataset.messageAt = "true";
+  time.title = label + " " + formatTime(value);
+  return time;
+}
+
+function noteRow(note) {
+  const row = element("li", "", "entry entry-note");
+  const meta = element("div", "", "entry-meta");
+  const time = element("time", storyTime(new Date(note.clock), liveClock(state.save)));
+  time.dateTime = note.clock;
+  const remove = element("button", "删除", "quiet note-action");
+  remove.type = "button";
+  remove.setAttribute("aria-label", "删除这条原话");
+  remove.addEventListener("click", () => operation(remove, async () => {
+    const save = await api("remove-note", {world: state.save.world, target: note.id});
+    assignNoteSave(save);
+  }));
+  meta.append(element("strong", "原话"), time, remove);
+  row.append(meta, element("p", note.text));
+  return row;
+}
+
+function noteButton(after, clock) {
+  const button = element("button", "补写", "quiet note-action");
   button.type = "button";
-  button.setAttribute("aria-label", "查看真实模型调用");
+  button.addEventListener("click", () => {
+    if (state.busy) return;
+    $("note-time").textContent = clock ? formatTime(clock) : "开场之后";
+    $("note-text").value = "";
+    $("note-error").hidden = true;
+    $("note-dialog").dataset.after = after;
+    $("note-dialog").showModal();
+    $("note-text").focus();
+  });
+  return button;
+}
+
+function assignNoteSave(save, scroll) {
+  const previous = state.save;
+  if (previous.world === save.world) {
+    const known = new Set(save.history.map(event => event.id));
+    const loaded = previous.history.filter(event => !known.has(event.id));
+    if (loaded.length) {
+      save.history.unshift(...loaded);
+      save.older = previous.older;
+    }
+  }
+  state.view = "history";
+  toggleDebug(false);
+  toggleCollection(false);
+  assignSave(save, scroll);
+}
+
+function appendCallMark(container, id, showFailure = false, calls = state.marks.get(id)) {
+  if (!calls?.length) {
+    if (showFailure) {
+      const dot = element("span", "", "call-marker failure-dot");
+      dot.setAttribute("aria-hidden", "true");
+      container.append(dot);
+    }
+    return;
+  }
+  const simulated = calls.every(call => call.profile === "mock");
+  const button = element("button", "", simulated ? "call-marker mock-marker" : "call-marker");
+  button.type = "button";
+  button.setAttribute("aria-label", simulated ? "查看 Mock 模拟 Token" : "查看真实模型 Token");
   bindHint(button, calls.map(call => [
-    roleNames[call.role], providerNames[call.provider], call.model_id ?? call.profile,
+    roleNames[call.role], call.profile === "mock" ? "离线 Mock · 模拟估算" : providerNames[call.provider],
+    call.profile !== "mock" && (call.model_id ?? call.profile),
     call.http_status && "HTTP " + call.http_status,
     call.outcome === "ok" ? "已返回" : call.outcome === "error" ? "失败" : "等待返回",
-    call.input != null && call.output != null && `${call.input} 入 / ${call.output} 出 Token`,
-    call.cache != null && `输入缓存命中 ${call.cache} Token`,
+    call.input != null && `输入 ${call.input} Token`,
+    call.output != null && `输出 ${call.output} Token`,
+    call.input == null && call.output == null && call.outcome && "未返回 Token 用量",
+    call.profile !== "mock" && call.cache != null && `输入缓存命中 ${call.cache} Token`,
   ].filter(Boolean).join(" · ")));
   container.append(button);
 }
@@ -334,6 +470,7 @@ async function refreshMarks(save) {
     const params = new URLSearchParams({world: save.world});
     const {turns} = await api("trace?" + params);
     if (serial !== lastMarkRequest || state.save?.world !== save.world) return;
+    renderTrace(save, turns);
     const marks = new Map();
     for (const turn of turns) {
       const real = turn.calls.filter(call => call.profile !== "mock");
@@ -350,25 +487,49 @@ async function refreshMarks(save) {
   }
 }
 
-function renderOoc({question, response}) {
+function renderOoc(turn) {
+  const {question, response} = turn;
   const row = element("li", "", "entry entry-ooc");
   const heading = element("div", "", "entry-meta");
   heading.append(element("strong", "旁白 · OOC"));
   if (response?.call_id) appendCallMark(heading, response.call_id);
-  row.append(heading, element("p", question, "ooc-question"));
+  const actions = element("div", "", "ooc-actions");
+  const toggle = element("button", "", "quiet ooc-action");
+  const remove = element("button", "删除", "quiet ooc-action");
+  toggle.type = remove.type = "button";
+  remove.setAttribute("aria-label", "删除这条旁白问答");
+  const answer = element("div", "", "ooc-answer");
+  const sync = () => {
+    answer.hidden = Boolean(turn.collapsed);
+    toggle.textContent = turn.collapsed ? "展开" : "收起";
+    toggle.setAttribute("aria-expanded", String(!turn.collapsed));
+  };
+  toggle.addEventListener("click", () => {
+    turn.collapsed = !turn.collapsed;
+    sync();
+  });
+  remove.addEventListener("click", () => {
+    const index = state.ooc.indexOf(turn);
+    if (index !== -1) state.ooc.splice(index, 1);
+    renderStory();
+  });
+  sync();
+  actions.append(toggle, remove);
+  heading.append(actions);
+  row.append(heading, element("p", question, "ooc-question"), answer);
   if (!response) {
-    row.append(element("p", "旁白正在回答…", "muted"));
+    answer.append(element("p", "旁白正在回答…", "muted"));
     return row;
   }
-  if (response.note) row.append(element("p", response.note, "ooc-note muted"));
-  row.append(element("p", response.reply, response.failed ? "pending-error" : ""));
+  if (response.note) answer.append(element("p", response.note, "ooc-note muted"));
+  answer.append(element("p", response.reply, response.failed ? "pending-error" : ""));
   if (response.sources?.length) {
     const sources = element("details", "", "ooc-sources");
     sources.append(element("summary", "查看关联原文"));
     for (const source of response.sources) {
       sources.append(element("p", source.speaker + " · " + source.text));
     }
-    row.append(sources);
+    answer.append(sources);
   }
   return row;
 }
@@ -376,15 +537,29 @@ function renderOoc({question, response}) {
 function renderPending(pending = []) {
   $("pending").replaceChildren(...pending.map(item => {
     const row = element("li", "", "entry entry-player entry-pending");
+    paintBubble(row, speakerColor("player"));
     const body = element("div", "", "pending-body");
+    if (item.message_at) {
+      const meta = element("div", "", "entry-meta");
+      meta.append(messageTime(item.message_at, "发送时间"));
+      body.append(meta);
+    }
     const phrase = element("p", item.text);
-    appendCallMark(phrase, item.job);
+    if (item.running) phrase.setAttribute("aria-busy", "true");
     body.append(phrase);
-    if (item.error) body.append(element("p", item.error, "pending-error"));
+    if (item.error) {
+      const outcome = element("span", "", "pending-outcome");
+      appendCallMark(outcome, item.job, true);
+      outcome.append(element("span", item.error, "pending-error"));
+      phrase.append(" ", outcome);
+      if (item.hint) body.append(element("p", item.hint, "recovery-hint"));
+    } else {
+      appendCallMark(phrase, item.job);
+    }
     row.append(body);
     if (!item.running) {
-      const label = item.error ? "取回并编辑" : "撤回并编辑";
-      const edit = element("button", "↶", "quiet recall-message");
+      const label = item.error ? "重试" : "撤回并编辑";
+      const edit = element("button", item.error ? label : "↶", item.error ? "quiet" : "quiet recall-message");
       edit.setAttribute("aria-label", label);
       edit.title = label;
       edit.addEventListener("click", () => operation(edit, async () => {
@@ -397,20 +572,49 @@ function renderPending(pending = []) {
         $("message").value = result.recovered_text ?? item.text;
         updateMessageHint();
         $("message").focus();
+        if (item.error) notice([item.error, item.hint].filter(Boolean).join("\n"), true);
       }));
-      row.append(edit);
+      if (item.error) {
+        const actions = element("div", "", "pending-actions");
+        const record = element("button", "只记原话", "quiet");
+        record.disabled = state.save.lifecycle !== "active";
+        record.addEventListener("click", () => operation(record, async () => {
+          const result = await api("record-failed-rp", {world: state.save.world, job: item.job});
+          assignNoteSave(result, "latest");
+        }));
+        actions.append(edit, record);
+        body.append(actions);
+      } else {
+        row.append(edit);
+      }
     }
     return row;
   }));
 }
 
 function toggleCollection(open) {
+  if (open) toggleDebug(false);
   const toggle = $("collection-toggle");
   $("play-space").dataset.collectionOpen = String(open);
   toggle.setAttribute("aria-expanded", String(open));
   toggle.textContent = open ? "返回故事" : "查阅资料";
   if (!open && $("collection").contains(document.activeElement)) {
     $("message").focus({preventScroll: true});
+  }
+}
+
+function toggleDebug(open) {
+  const toggle = $("debug-toggle");
+  $("play-space").dataset.debugOpen = String(open);
+  $("story-debug").hidden = !open;
+  toggle.setAttribute("aria-expanded", String(open));
+  toggle.textContent = open ? "关闭调试" : "回合调试";
+  if (open) {
+    toggleCollection(false);
+    if ($("story-debug-list").dataset.world !== state.save?.world) {
+      $("story-debug-list").replaceChildren();
+    }
+    loadTrace().catch(error => notice(error.message, true));
   }
 }
 
@@ -455,8 +659,80 @@ function loadCollectionPrefs(world) {
     pins: new Set(Array.isArray(settings?.pins) ? settings.pins : []),
     removed: new Set(Array.isArray(settings?.removed) ? settings.removed : []),
     hidden: new Set(Array.isArray(hidden) ? hidden : []),
+    bubbleColors: new Map(Object.entries(settings?.bubbleColors ?? {}).filter(([, color]) =>
+      typeof color === "string" && bubbleHex.test(color))),
   };
 }
+
+function saveCollectionPrefs(prefs) {
+  writePref("localStorage", prefs.key, {
+    pins: [...prefs.pins], removed: [...prefs.removed], bubbleColors: Object.fromEntries(prefs.bubbleColors),
+  });
+}
+
+function defaultSpeakerColor(id) {
+  if (id === "player") return bubblePalette[0][1];
+  const index = state.save?.character_ids?.indexOf(id) ?? -1;
+  return index < 0 ? null : bubblePalette[1 + index % (bubblePalette.length - 1)][1];
+}
+
+function speakerColor(id) {
+  const fallback = defaultSpeakerColor(id);
+  return fallback ? (state.collectionPrefs?.bubbleColors.get(id) ?? fallback) : null;
+}
+
+function paintBubble(row, color) {
+  const channels = color.match(/[0-9a-f]{2}/gi).map(part => parseInt(part, 16) / 255)
+    .map(value => value <= .04045 ? value / 12.92 : ((value + .055) / 1.055) ** 2.4);
+  const light = channels[0] * .2126 + channels[1] * .7152 + channels[2] * .0722;
+  row.classList.add("colored-bubble");
+  row.classList.toggle("dark-bubble", light < .18);
+  row.style.setProperty("--bubble-bg", color);
+  row.style.setProperty("--bubble-ink", light >= .33 ? "var(--ink)" : light >= .18 ? "#080b0f" : "#fff");
+}
+
+function previewBubble(color) {
+  $("bubble-color").value = color;
+  paintBubble($("bubble-preview"), color);
+  for (const choice of $("bubble-swatches").children) {
+    choice.setAttribute("aria-pressed", String(choice.value === color));
+  }
+}
+
+function editBubble(entry) {
+  bubbleEditor = {world: state.save.world, id: entry.id};
+  $("bubble-person").textContent = entry.name;
+  previewBubble(speakerColor(entry.id));
+  $("bubble-dialog").showModal();
+}
+
+$("bubble-swatches").replaceChildren(...bubblePalette.map(([name, color]) => {
+  const choice = element("button", "", "bubble-swatch");
+  choice.type = "button";
+  choice.value = color;
+  choice.style.setProperty("--bubble-bg", color);
+  choice.setAttribute("aria-label", name);
+  choice.title = name;
+  choice.addEventListener("click", () => previewBubble(color));
+  return choice;
+}));
+$("bubble-color").addEventListener("input", event => previewBubble(event.currentTarget.value));
+$("bubble-default").addEventListener("click", () => previewBubble(defaultSpeakerColor(bubbleEditor.id)));
+$("bubble-cancel").addEventListener("click", () => $("bubble-dialog").close());
+$("bubble-form").addEventListener("submit", event => {
+  event.preventDefault();
+  if (bubbleEditor?.world !== state.save?.world) return;
+  const id = bubbleEditor.id;
+  const color = $("bubble-color").value;
+  const prefs = state.collectionPrefs;
+  if (color === defaultSpeakerColor(id)) prefs.bubbleColors.delete(id);
+  else prefs.bubbleColors.set(id, color);
+  saveCollectionPrefs(prefs);
+  $("bubble-dialog").close();
+  renderStory();
+  renderCollection(false);
+  $("directory").querySelector('[data-collection-id="' + CSS.escape(id) + '"] .bubble-swatch')?.focus();
+});
 
 function updateCollectionPref(action, entry) {
   const prefs = state.collectionPrefs;
@@ -473,7 +749,7 @@ function updateCollectionPref(action, entry) {
     prefs.removed.delete(entry);
   }
   writePref("sessionStorage", prefs.key, [...prefs.hidden]);
-  writePref("localStorage", prefs.key, {pins: [...prefs.pins], removed: [...prefs.removed]});
+  saveCollectionPrefs(prefs);
   renderCollection(false);
   const selector = '[data-collection-id="' + CSS.escape(entry) + '"] summary';
   const updated = $("collection-scroll").querySelector(selector);
@@ -517,9 +793,10 @@ function compactEntry(entry, place) {
   row.dataset.collectionId = entry.id;
   const pin = state.collectionPrefs.pins.has(entry.id);
   const lines = place ? [
+    place.current && "当前位置",
     place.parent && "位于 " + place.parent,
     place.present.length && place.present.join("、") + " 在这里",
-    place.adjacent.length && "已知路线 · " + place.adjacent.join("、"),
+    ...(place.connectionLines ?? []),
   ].filter(Boolean) : Object.entries(publicFields).flatMap(([name, label]) =>
     entry.public_profile?.[name] ? [label + " · " + entry.public_profile[name]] : []);
   const name = element(lines.length ? "button" : "span", entry.name, "compact-name");
@@ -546,8 +823,33 @@ function compactEntry(entry, place) {
     button.addEventListener("click", () => updateCollectionPref(action, entry.id));
     actions.append(button);
   }
+  if (place?.reachable && state.save.lifecycle === "active") {
+    const go = element("button", "前往", "secondary");
+    go.type = "button";
+    go.setAttribute("aria-label", "前往 " + place.name);
+    go.addEventListener("click", () => operation(go, async () => {
+      const {world, version} = state.save;
+      const result = await api("move-player", {world, version, target: place.id});
+      state.view = "history";
+      assignSave(result, "latest");
+    }));
+    actions.prepend(go);
+  }
   menu.append(summary, actions);
-  row.append(name, menu);
+  const color = place ? null : speakerColor(entry.id);
+  if (color) {
+    const title = element("div", "", "person-title");
+    const change = element("button", "", "bubble-swatch person-swatch");
+    change.type = "button";
+    change.style.setProperty("--bubble-bg", color);
+    change.setAttribute("aria-label", "更改 " + entry.name + " 的气泡颜色");
+    change.title = "气泡颜色";
+    change.addEventListener("click", () => editBubble(entry));
+    title.append(change, name);
+    row.append(title, menu);
+  } else {
+    row.append(name, menu);
+  }
   return row;
 }
 
@@ -650,9 +952,111 @@ function showMap(panel, places) {
     panel.replaceChildren(element("p", "当前服务未返回地点图，请重启 Garden 后刷新页面。", "muted"));
     return;
   }
-  const list = element("ul", "", "compact-list");
-  for (const place of currentList(places)) list.append(compactEntry(place, place));
-  panel.replaceChildren(list.children.length ? list : element("p", "暂无显示的地点。", "muted"));
+  const visible = currentList(places);
+  if (!visible.length) {
+    panel.replaceChildren(element("p", "暂无显示的地点。", "muted"));
+    return;
+  }
+  const byId = new Map(visible.map(place => [place.id, place]));
+  const neighbors = new Map(visible.map(place => [place.id, new Set()]));
+  const edges = [];
+  for (const place of visible) {
+    for (const link of place.links ?? []) {
+      if (!byId.has(link.to)) continue;
+      const reverse = byId.get(link.to).links?.filter(item => item.to === place.id) ?? [];
+      const back = reverse.some(item => item.kind === link.kind);
+      neighbors.get(place.id).add(link.to);
+      neighbors.get(link.to).add(place.id);
+      if (!back || place.id < link.to) edges.push({from: place.id, to: link.to, kind: link.kind,
+        directed: !back, offset: !back && reverse.length ? 3 : 0});
+    }
+  }
+  const legend = element("div", "", "map-legend");
+  for (const [label, style] of [["普通通路", "walk"], ["传送 / 箱内外通道", "magic"]]) {
+    legend.append(element("span", label, "map-legend-" + style));
+  }
+  const map = element("div", "", "map-components");
+  const unplaced = new Set(visible.map(place => place.id));
+  const current = visible.find(place => place.current)?.id;
+  while (unplaced.size) {
+    const root = unplaced.has(current) ? current : unplaced.values().next().value;
+    const ranks = [[root]];
+    unplaced.delete(root);
+    for (let i = 0; i < ranks.length; i++) {
+      const next = [];
+      for (const id of ranks[i]) {
+        for (const neighbor of neighbors.get(id)) if (unplaced.delete(neighbor)) next.push(neighbor);
+      }
+      if (next.length) ranks.push(next);
+    }
+    map.append(drawMapComponent(ranks, byId, edges));
+  }
+  panel.replaceChildren(legend, map);
+}
+
+const mapConnectionNames = {walk: "普通通路", portal: "魔法传送", pocket: "箱内外通道"};
+
+function drawMapComponent(ranks, places, edges) {
+  const width = 320;
+  const positions = new Map();
+  let rowIndex = 0;
+  for (const rank of ranks) {
+    for (let i = 0; i < rank.length; i += 2) {
+      const pair = rank.slice(i, i + 2);
+      pair.forEach((id, index) => positions.set(id, {x: pair.length === 1 ? 160 : 82 + index * 156, y: 29 + rowIndex * 78}));
+      rowIndex++;
+    }
+  }
+  const height = 58 + (rowIndex - 1) * 78;
+  const component = element("div", "", "map-component");
+  component.style.height = height + "px";
+  const canvas = element("canvas", "", "map-connections");
+  canvas.width = width * 2;
+  canvas.height = Math.min(height * 2, 8192);
+  canvas.setAttribute("aria-hidden", "true");
+  const context = canvas.getContext("2d");
+  if (context) {
+    context.scale(2, canvas.height / height);
+    context.lineWidth = 2;
+    for (const edge of edges) {
+      const start = positions.get(edge.from), end = positions.get(edge.to);
+      if (!start || !end) continue;
+      const angle = Math.atan2(end.y - start.y, end.x - start.x);
+      const offsetX = -Math.sin(angle) * edge.offset, offsetY = Math.cos(angle) * edge.offset;
+      context.strokeStyle = edge.kind === "walk" ? "#537b9b" : "#8062a0";
+      context.setLineDash(edge.kind === "walk" ? [] : [5, 4]);
+      context.beginPath();
+      context.moveTo(start.x + offsetX, start.y + offsetY);
+      context.lineTo(end.x + offsetX, end.y + offsetY);
+      context.stroke();
+      if (edge.directed) {
+        const inset = Math.min(72 / Math.abs(Math.cos(angle)), 21 / Math.abs(Math.sin(angle))) + 2;
+        const x = end.x + offsetX - Math.cos(angle) * inset, y = end.y + offsetY - Math.sin(angle) * inset;
+        context.setLineDash([]);
+        context.beginPath();
+        context.moveTo(x - 8 * Math.cos(angle - .5), y - 8 * Math.sin(angle - .5));
+        context.lineTo(x, y);
+        context.lineTo(x - 8 * Math.cos(angle + .5), y - 8 * Math.sin(angle + .5));
+        context.stroke();
+      }
+    }
+  }
+  const nodes = element("ul", "", "map-nodes");
+  nodes.setAttribute("aria-label", "地点与通路");
+  for (const [id, position] of positions) {
+    const place = places.get(id);
+    const from = (place.links ?? []).filter(link => places.has(link.to)).map(link =>
+      mapConnectionNames[link.kind] + " · " + places.get(link.to).name);
+    const incoming = edges.filter(edge => edge.directed && edge.to === id && places.has(edge.from)).map(edge =>
+      "来自 " + places.get(edge.from).name + " · " + mapConnectionNames[edge.kind]);
+    const card = compactEntry(place, {...place, connectionLines: [...from, ...incoming]});
+    card.classList.toggle("map-current", Boolean(place.current));
+    card.style.left = position.x / width * 100 + "%";
+    card.style.top = position.y + "px";
+    nodes.append(card);
+  }
+  component.append(canvas, nodes);
+  return component;
 }
 
 function openDemoPicker() {
@@ -660,19 +1064,58 @@ function openDemoPicker() {
     notice("当前服务没有返回试玩模组，请重启 Garden 后刷新页面。", true);
     return;
   }
-  $("demo-options").replaceChildren(...state.demos.map(demo => {
-    const button = element("button", demo.name, "secondary");
-    button.append(element("small", demo.description));
-    button.addEventListener("click", () => operation(button, async () => {
-      $("demo-dialog").close();
-      await create(demo.mod_id);
-    }));
-    return button;
-  }));
+  $("entry-module").replaceChildren(...state.demos.map(d => new Option(d.name, d.mod_id)));
+  $("entry-description").textContent = state.demos[0].description;
+  renderPersonas("");
+  $("entry-status").textContent = "";
+  $("persona-editor").open = false;
   $("demo-dialog").showModal();
 }
 
+function renderPersonas(selected) {
+  $("entry-persona").replaceChildren(new Option("使用模组预设身份", ""),
+    ...state.personas.map(p => new Option(p.name + (p.identity ? " · " + p.identity : ""), p.id)));
+  $("entry-persona").value = selected;
+  $("entry-adaptation").value = "";
+  $("adaptation-row").hidden = !selected;
+}
+
+$("entry-module").onchange = () => {
+  $("entry-description").textContent = state.demos.find(d => d.mod_id === $("entry-module").value).description;
+};
+$("entry-persona").onchange = () => renderPersonas($("entry-persona").value);
+click("persona-store", async () => {
+  try {
+    const persona = await api("personas", {name: $("persona-name").value, identity: $("persona-identity").value,
+      species: $("persona-species").value});
+    state.personas.push(persona);
+    renderPersonas(persona.id);
+    for (const id of ["persona-name", "persona-identity", "persona-species"]) $(id).value = "";
+    $("persona-editor").open = false;
+    $("entry-status").textContent = "自设卡已保存。";
+  } catch (error) { $("entry-status").textContent = error.message; }
+});
+click("entry-confirm", async () => {
+  try {
+    await create($("entry-module").value, $("entry-persona").value || null, $("entry-adaptation").value);
+    $("demo-dialog").close();
+  } catch (error) { $("entry-status").textContent = error.message; }
+});
+
 function assignSave(save, scroll) {
+  if (state.save?.world !== save.world) {
+    $("story-debug-list").replaceChildren();
+    liveReveals = new Map();
+  } else {
+    save.call_marks = {...state.save.call_marks, ...save.call_marks};
+    if (save.version !== state.save.version) {
+      const known = new Set(state.save.history.map(event => event.id));
+      const replies = save.history.filter(event => event.kind !== "rp" && event.message_at && !known.has(event.id)
+        && Math.abs(Date.now() - new Date(event.message_at).getTime()) < 20000).slice(-3);
+      const now = performance.now();
+      liveReveals = new Map(replies.map((event, index) => [event.id, now + index * 440]));
+    }
+  }
   state.save = save;
   for (const world of state.worlds) {
     if (world.world === save.world) world.lifecycle = save.lifecycle;
@@ -704,7 +1147,6 @@ async function choose(world) {
   if (narrowScreen.matches) $("save-drawer").open = false;
   renderRoutes();
   renderNarrationSettings();
-  if (!$("admin").hidden) await loadTrace();
 }
 
 async function refreshList() {
@@ -712,6 +1154,7 @@ async function refreshList() {
   state.token = initial.token;
   state.worlds = initial.worlds;
   state.demos = initial.demos ?? [];
+  state.personas = initial.personas ?? [];
   state.shared = initial.shared;
   state.inviteUntil = initial.invite_seconds ? Date.now() + initial.invite_seconds * 1000 : 0;
   renderWorlds();
@@ -808,9 +1251,9 @@ function updateMessageHint() {
   updateControls();
 }
 
-async function create(source) {
+async function create(source, persona = null, adaptation = "") {
   const world = source + "-" + crypto.randomUUID().slice(0, 8);
-  await api("create", {world, source});
+  await api("create", {world, source, persona, adaptation});
   await refreshList();
   await choose(world);
   show("play");
@@ -830,8 +1273,11 @@ function show(section) {
   syncViewport();
 }
 
-function consent(routes) {
-  return routes.every(id => id === "mock") || window.confirm("本次将调用真实模型，供应商可能计费。继续？");
+function consent(routes, message = "本次操作可能调用真实模型并产生费用。") {
+  if (routes.every(id => !id || id === "mock")) return true;
+  if ($("confirm-model-calls").checked && !window.confirm(message + "继续？")) return false;
+  notice(message, false, true);
+  return true;
 }
 
 async function playTurn(kind, detail) {
@@ -850,17 +1296,24 @@ async function playTurn(kind, detail) {
   }
 }
 
-function modelOptions(select, selected) {
-  const options = [new Option("Mock（离线）", "mock"), ...state.settings.models.map(
-    profile => new Option(profile.model_id + " · " + profile.id, profile.id))];
+function modelOptions(select, selected, check = false) {
+  const options = [new Option("Mock（离线）", "mock"), ...state.settings.models.map(profile => {
+    const needsKey = check && !state.settings.providers[profile.provider]?.has_key;
+    const option = new Option(profile.model_id + " · " + profile.id + (needsKey ? " · 缺少 Key" : ""), profile.id);
+    option.disabled = needsKey;
+    return option;
+  })];
   select.replaceChildren(...options);
-  if (options.some(option => option.value === selected)) select.value = selected;
+  if (options.some(option => option.value === selected && !option.disabled)) select.value = selected;
 }
 
 function renderRoutes() {
   if (!state.settings || !state.save) return;
   modelOptions($("route-character"), state.save.routes.character);
   modelOptions($("route-world"), state.save.routes.world);
+  for (const input of $("routing").querySelectorAll("select,button")) {
+    input.disabled = state.save.lifecycle === "archived";
+  }
 }
 
 const narrationLabels = {playfulness: ["含蓄", "自然", "爱接梗"], length: ["短", "适中", "长"]};
@@ -881,16 +1334,54 @@ function renderNarrationSettings() {
   updateNarrationLabels();
 }
 
-function showProvider() {
+function showProvider(profileId) {
   const provider = $("provider").value;
   const settings = state.settings.providers[provider];
-  const profile = state.settings.models.find(item => item.provider === provider);
+  const profiles = state.settings.models.filter(item => item.provider === provider);
+  const profile = profiles.find(item => item.id === profileId) ?? profiles[0];
   $("endpoint").value = settings?.endpoint ?? "";
   $("profile-id").value = profile?.id ?? "custom-model";
   $("model-id").value = profile?.model_id ?? "";
   $("key").value = "";
   $("json-mode").checked = profile?.json_mode ?? false;
-  $("key-state").textContent = settings?.has_key ? "服务器已保存 Key" : "尚未为此供应商保存 Key";
+  clearModelCatalog();
+  updateKeyState();
+}
+
+function modelConnection() {
+  const endpoint = $("endpoint").value.trim().replace(/\/+$/, "").replace(/\/chat\/completions$/, "").replace(/\/+$/, "");
+  return {provider: $("provider").value, endpoint, key: $("key").value.trim()};
+}
+
+function updateKeyState() {
+  const {provider, endpoint, key} = modelConnection();
+  const saved = state.settings?.providers[provider];
+  const message = key ? "已填写 Key，保存后可供存档使用"
+    : saved?.has_key && saved.endpoint === endpoint ? "当前地址已保存 Key" : "当前地址需要填写 Key";
+  $("key-state").textContent = message;
+}
+
+function clearModelCatalog() {
+  $("model-catalog-field").hidden = true;
+  $("model-catalog").replaceChildren();
+}
+
+function selectCatalogModel() {
+  const model = $("model-catalog").value;
+  if (!model) return;
+  const {provider, endpoint} = modelConnection();
+  const saved = state.settings.providers[provider];
+  const profiles = state.settings.models;
+  const existing = saved?.endpoint === endpoint
+    ? profiles.find(item => item.provider === provider && item.model_id === model) : null;
+  const used = new Set(["mock", ...profiles.map(item => item.id)]);
+  const slug = model.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").slice(0, 50);
+  const base = /^[a-z]/.test(slug) ? slug : "model-" + slug;
+  let id = base;
+  for (let suffix = 2; used.has(id); suffix++) id = `${base}-${suffix}`;
+  $("model-id").value = model;
+  $("profile-id").value = existing?.id ?? id;
+  if (existing) $("json-mode").checked = existing.json_mode;
 }
 
 function usage(summary) {
@@ -900,37 +1391,134 @@ function usage(summary) {
   $("usage").textContent = stats.join(" · ");
 }
 
-function renderSettings(settings, fillProvider = false) {
+function renderSettings(settings, fillProvider = false, checkProfile = $("check-profile").value) {
   state.settings = settings;
   usage(settings.usage);
-  modelOptions($("check-profile"), $("check-profile").value || "mock");
-  if (fillProvider) showProvider();
+  const firstReady = !checkProfile && fillProvider
+    ? settings.models.find(item => settings.providers[item.provider]?.has_key) : null;
+  modelOptions($("check-profile"), checkProfile || firstReady?.id || "mock", true);
+  if (fillProvider) {
+    if (firstReady) $("provider").value = firstReady.provider;
+    showProvider(firstReady?.id);
+  }
   renderRoutes();
 }
 
 let traceStamp = "";
+let serverLogStamp = "";
+let serverLogLoading = false;
+const serverLogActions = {start: "服务启动", stop: "服务停止", character: "角色模型", world: "世界模型",
+  support: "同场角色模型", check: "连接测试", rp: "玩家回合", advance: "手动推进", scene: "场景收尾", auto: "自主推进",
+  character_validation: "角色校验", world_validation: "世界校验", queued_rp: "队列处理"};
+const serverLogResults = {ok: "完成", error: "失败", running: "调用中", committed: "已入档", rejected: "已拒绝", skipped: "已跳过"};
+const serverLogFields = {world: "存档", job: "回合 ID", profile: "档位", provider: "供应商", model_id: "模型",
+  http_status: "HTTP", seconds: "耗时（秒）", prompt_bytes: "请求上下文（字节）", structured: "程序要求 JSON",
+  json_mode: "发送了 JSON 模式参数", output_limit: "输出上限", finish: "结束原因", reply_chars: "正文长度（字符）",
+  json: "JSON", normalized: "整理过格式", fields: "识别字段", extra_fields: "其他字段数",
+  line: "错误行", column: "错误列", problem: "解析提示", validation: "校验", exception: "错误类型",
+  input: "输入 Token", output: "输出 Token", cache: "缓存 Token", reasoning: "推理 Token",
+  automated: "自动执行", version: "存档版本", event_count: "提交事件数", pid: "进程", port: "端口"};
+
+async function loadServerLog() {
+  if (serverLogLoading) return;
+  const list = $("server-log-entries");
+  serverLogLoading = true;
+  try {
+    const {entries} = await api("server-log");
+    const stamp = JSON.stringify([displayTimezone, entries]);
+    if (stamp === serverLogStamp) return;
+    serverLogStamp = stamp;
+    const opened = new Set([...list.querySelectorAll("details[open]")].map(row => row.dataset.logKey));
+    const scroll = list.scrollTop;
+    list.replaceChildren(...entries.map(entry => {
+      const row = element("li");
+      const details = element("details");
+      details.dataset.logKey = [entry.stamp, entry.category, entry.action, entry.fields.job].join("|");
+      details.open = opened.has(details.dataset.logKey);
+      const action = serverLogActions[entry.action] ?? entry.action;
+      const result = entry.category === "model" && entry.result === "ok" ? "已返回" : serverLogResults[entry.result];
+      const title = [turnTimeFormat.format(new Date(entry.stamp)), action, entry.fields.profile, result].filter(Boolean);
+      details.append(element("summary", title.join(" · "), entry.result === "error" ? "pending-error" : ""));
+      const fields = element("dl");
+      for (const [key, name] of Object.entries(serverLogFields)) {
+        const value = entry.fields[key];
+        if (value == null) continue;
+        const display = typeof value === "boolean" ? (value ? "是" : "否")
+          : Array.isArray(value) ? (value.join("、") || "—") : String(value);
+        fields.append(element("dt", name), element("dd", display));
+      }
+      details.append(fields);
+      row.append(details);
+      return row;
+    }));
+    if (!entries.length) list.append(element("li", "暂无服务器记录。", "muted"));
+    list.scrollTop = scroll;
+  } catch {
+    if (!list.children.length) list.append(element("li", "暂时无法读取服务器日志。", "muted"));
+  } finally {
+    serverLogLoading = false;
+  }
+}
+
+$("server-log-inspect").addEventListener("toggle", () => {
+  if ($("server-log-inspect").open) loadServerLog();
+});
+$("refresh-server-log").addEventListener("click", loadServerLog);
+window.setInterval(() => {
+  if (state.owner && !$("play").hidden && $("server-log").open && $("server-log-inspect").open && !document.hidden
+      && $("collection").getClientRects().length) loadServerLog();
+}, 4000);
+
+async function copyServerLog() {
+  const feedback = $("server-log-feedback");
+  feedback.textContent = "";
+  feedback.hidden = false;
+  let report;
+  try {
+    report = await api("server-log");
+  } catch (error) {
+    feedback.textContent = error.message;
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(JSON.stringify(report, null, 2));
+    feedback.textContent = "诊断日志已复制。";
+  } catch {
+    feedback.textContent = "浏览器无法复制。可以点「下载 JSON」。";
+  }
+}
+
+click("copy-server-log", copyServerLog);
+
 async function loadTrace() {
   const save = state.save;
   if (!save) return;
-  if ($("trace-world").dataset.world !== save.world) {
-    $("trace-world").dataset.world = save.world;
-    $("trace-world").textContent = save.name + " · 最近 60 次调用";
-    $("trace-list").replaceChildren();
-  }
   const params = new URLSearchParams({world: save.world});
   const {turns} = await api("trace?" + params);
-  if (state.save?.world !== save.world) return;
+  if (state.save?.world === save.world) renderTrace(save, turns);
+}
+
+function renderTrace(save, turns) {
   const stamp = JSON.stringify([save.world, turns]);
-  if (stamp === traceStamp && $("trace-list").hasChildNodes()) return;
+  if (stamp === traceStamp && $("story-debug-list").hasChildNodes()) return;
   traceStamp = stamp;
   const kinds = {rp: "玩家 RP", auto: "自主推进", manual: "手动回合", ooc: "旁白 OOC"};
   const rows = turns.map(turn => {
     const row = element("li", "", "trace-turn");
     const heading = element("div", "", "trace-meta");
-    const stateLabel = turn.kind === "ooc" ? "只读问答" : turn.committed ? "已入档" : turn.waiting ? "等待调用" : "未入档";
+    let stateLabel = "未入档";
+    if (turn.kind === "ooc") stateLabel = "只读问答";
+    else if (turn.committed) stateLabel = turn.error ? "仅原话入档" : "已入档";
+    else if (turn.waiting) stateLabel = "等待调用";
+    else if (!turn.error && turn.calls.some(call => !call.outcome)) stateLabel = "调用中";
     heading.append(element("strong", kinds[turn.kind]), element("span", stateLabel));
     row.append(heading);
     if (turn.text) row.append(element("p", turn.text, "trace-phrase"));
+    if (turn.error) {
+      if (turn.stamp) row.append(element("p", formatTime(turn.stamp), "muted"));
+      row.append(element("p", turn.error, "pending-error trace-phrase"));
+      if (turn.hint) row.append(element("p", turn.hint, "muted trace-phrase"));
+    }
     for (const call of turn.calls) {
       const card = element("div", "", "trace-call");
       const route = providerNames[call.provider] ?? "旧记录";
@@ -947,7 +1535,9 @@ async function loadTrace() {
     }
     return row;
   });
-  $("trace-list").replaceChildren(...(rows.length ? rows : [element("li", "这个存档还没有调用记录。", "muted")]));
+  if (!rows.length) rows.push(element("li", "这个存档还没有调用记录。", "muted"));
+  $("story-debug-list").dataset.world = save.world;
+  $("story-debug-list").replaceChildren(...rows);
 }
 
 let publicProfileEdited = false;
@@ -976,7 +1566,7 @@ function click(id, callback) {
 function submit(id, callback) {
   $(id).addEventListener("submit", event => {
     event.preventDefault();
-    operation(event.submitter, callback);
+    operation(event.submitter, () => callback(event.submitter));
   });
 }
 
@@ -1006,8 +1596,9 @@ submit("login-form", async () => {
     $("owner-password").select();
   }
 });
+$("share-world").addEventListener("change", updateControls);
 click("share-current", async () => {
-  const result = await api("share", {world: state.save.world});
+  const result = await api("share", {world: $("share-world").value});
   state.shared = result.shared;
   clearInvitation();
   notice("访客现在可以查看这个存档的公开动态。");
@@ -1045,10 +1636,17 @@ click("play-tab", () => show("play"));
 click("admin-tab", async () => {
   show("admin");
   renderSettings(await api("models"), true);
-  renderNarrationSettings();
-  await Promise.all([loadDraft(), loadTrace()]);
+  await loadDraft();
 });
-click("refresh-trace", loadTrace);
+click("save-settings", async () => {
+  renderSettings(await api("models"));
+  renderNarrationSettings();
+  $("settings-world").textContent = state.save.name;
+  $("save-settings-feedback").hidden = true;
+  $("save-settings-dialog").showModal();
+});
+$("debug-toggle").addEventListener("click", () => toggleDebug($("story-debug").hidden));
+click("refresh-story-debug", loadTrace);
 click("advance", () => playTurn("advance", {minutes: 60}));
 for (const view of ["featured", "history"]) {
   click(view + "-tab", () => {
@@ -1075,8 +1673,31 @@ click("older", async () => {
   const save = state.save;
   const response = await api("history?world=" + encodeURIComponent(save.world) + "&before=" + encodeURIComponent(save.older));
   save.history.unshift(...response.history);
+  save.call_marks = {...save.call_marks, ...response.call_marks};
   save.older = response.older;
   renderStory("prepend");
+});
+click("write-note", async () => {
+  const message = $("message");
+  const save = await api("write-note", {world: state.save.world, job: crypto.randomUUID(), text: message.value.trim()});
+  message.value = "";
+  assignNoteSave(save, "latest");
+  updateMessageHint();
+});
+click("close-note", () => $("note-dialog").close());
+submit("note-form", async () => {
+  const dialog = $("note-dialog");
+  const error = $("note-error");
+  error.hidden = true;
+  try {
+    const save = await api("write-note", {world: state.save.world, job: crypto.randomUUID(),
+      text: $("note-text").value.trim(), after: dialog.dataset.after});
+    dialog.close();
+    assignNoteSave(save);
+  } catch (failure) {
+    error.textContent = failure.message;
+    error.hidden = false;
+  }
 });
 click("lifecycle", async () => {
   const {world, version, lifecycle} = state.save;
@@ -1085,10 +1706,26 @@ click("lifecycle", async () => {
 click("check-model", async () => {
   const profile = $("check-profile").value;
   if (!consent([profile])) return;
-  const result = await api("check", {profile, consent: true});
-  usage(result.usage);
-  notice(result.model_id + " 连接测试通过。");
+  await checkModel({profile});
 });
+click("load-model-catalog", async () => {
+  if (!$("endpoint").reportValidity()) return;
+  const connection = modelConnection();
+  clearModelCatalog();
+  const {models} = await api("model-catalog", connection);
+  const current = modelConnection();
+  if (Object.keys(connection).some(field => connection[field] !== current[field])) return;
+  if (!models.length) {
+    notice("网关未返回可用模型。可以手动填写模型 ID。");
+    return;
+  }
+  const placeholder = new Option("选择模型", "");
+  placeholder.disabled = true;
+  placeholder.selected = true;
+  $("model-catalog").replaceChildren(placeholder, ...models.map(id => new Option(id, id)));
+  $("model-catalog-field").hidden = false;
+});
+$("model-catalog").addEventListener("change", selectCatalogModel);
 click("draft-save", async () => {
   const kind = $("draft-kind").value;
   const draft = {kind, text: $("draft-text").value};
@@ -1110,6 +1747,10 @@ $("composer").addEventListener("focusout", () => requestAnimationFrame(syncViewp
 window.addEventListener("resize", syncViewport);
 window.visualViewport?.addEventListener("resize", syncViewport);
 $("provider").addEventListener("change", showProvider);
+for (const id of ["endpoint", "key"]) $(id).addEventListener("input", () => {
+  clearModelCatalog();
+  updateKeyState();
+});
 $("draft-kind").addEventListener("change", () => operation(null, loadDraft));
 $("message").addEventListener("input", updateMessageHint);
 $("message").addEventListener("keydown", event => {
@@ -1130,6 +1771,10 @@ submit("composer", async () => {
   if (rp && !Array.isArray(save.pending)) {
     throw new Error("当前服务不支持延后处理 RP，请重启 Garden 后刷新页面。");
   }
+  const routes = rp ? Object.values(save.routes) : questions.length ? [save.routes.world] : [];
+  const groupNotice = rp && save.routes.character !== "mock" && save.characters.length > 1
+    ? "本次操作可能产生模型费用。同场有另一位角色参与时，最多会额外调用一次角色模型。" : undefined;
+  if (!consent(routes, groupNotice)) return;
   let sent = 0;
   try {
     if (rp) {
@@ -1141,8 +1786,12 @@ submit("composer", async () => {
       assignSave(latest, "latest");
     }
     for (const question of questions) {
-      const row = {question: question.text, response: null, after: state.save.history.at(-1)?.id};
-      state.ooc.push(row);
+      const failed = state.ooc.findLast(row => row.question === question.text && row.response?.failed);
+      const row = failed ?? {question: question.text, response: null};
+      row.response = null;
+      row.collapsed = false;
+      row.after = state.save.history.at(-1)?.id;
+      if (!failed) state.ooc.push(row);
       state.view = "history";
       toggleCollection(false);
       renderStory("latest");
@@ -1165,42 +1814,64 @@ submit("composer", async () => {
     }
   }
 });
-submit("model-form", async () => {
-  const saved = await api("models", {
-    provider: $("provider").value, profile_id: $("profile-id").value.trim(),
-    model_id: $("model-id").value.trim(), endpoint: $("endpoint").value.trim(),
-    key: $("key").value.trim(), json_mode: $("json-mode").checked,
-  });
-  renderSettings(saved);
-  const profile = saved.models.find(item => item.id === $("profile-id").value.trim());
-  $("model-id").value = profile.model_id;
-  $("key").value = "";
-  $("key-state").textContent = state.settings.providers[$("provider").value]?.has_key ? "服务器已保存 Key" : "尚未保存 Key";
-  notice("接入已保存。");
+async function checkModel(input) {
+  const result = await api("check", {...input, consent: true});
+  usage(result.usage);
+  notice(result.model_id + (input.draft ? " 测试通过。点击保存接入后可用于存档。" : " 连接测试通过。"));
+}
+
+submit("model-form", async button => {
+  const draft = {
+    ...modelConnection(), profile_id: $("profile-id").value.trim(),
+    model_id: $("model-id").value.trim(), json_mode: $("json-mode").checked,
+  };
+  if (button?.id === "check-draft") {
+    if (consent([draft.provider])) await checkModel({draft});
+    return;
+  }
+  const saved = await api("models", draft);
+  renderSettings(saved, false, draft.profile_id);
+  const provider = saved.providers[draft.provider];
+  if ($("provider").value === draft.provider && $("profile-id").value.trim() === draft.profile_id) {
+    $("model-id").value = saved.models.find(item => item.id === draft.profile_id).model_id;
+    $("endpoint").value = provider.endpoint;
+    $("key").value = "";
+    updateKeyState();
+  }
+  notice(provider.has_key ? "接入已保存。可在当前存档为角色和世界选择此档位。" : "档位已保存。请填写当前地址的 Key 后再测试。");
 });
 submit("display-form", async () => {
   const settings = await api("display", {timezone: $("display-timezone").value});
   setDisplayTimezone(settings.timezone);
   traceStamp = "";
   renderStory();
-  await loadTrace();
+  if (state.save) loadTrace().catch(() => {});
   notice("时区已保存。");
 });
 $("narration-form").addEventListener("input", updateNarrationLabels);
-submit("narration-form", async () => {
+async function changeSaveSettings(path, fields, success) {
   const {world, version} = state.save;
+  const feedback = $("save-settings-feedback");
+  feedback.textContent = "";
+  feedback.hidden = false;
+  feedback.classList.remove("pending-error");
+  try {
+    assignSave(await api(path, {world, version, ...fields}));
+    feedback.textContent = success;
+  } catch (error) {
+    feedback.textContent = error.message;
+    feedback.classList.add("pending-error");
+  }
+}
+
+submit("narration-form", async () => {
   const settings = {length: Number($("narration-length").value),
     playfulness: Number($("narration-playfulness").value), emoji: $("narration-emoji").checked};
-  assignSave(await api("narration", {world, version, settings}));
-  renderNarrationSettings();
-  notice("叙事设置已保存。");
+  await changeSaveSettings("narration", {settings}, "文风已保存。");
 });
 submit("routing", async () => {
-  const {world, version} = state.save;
   const routes = {character: $("route-character").value, world: $("route-world").value};
-  assignSave(await api("routes", {world, version, routes}));
-  renderRoutes();
-  notice("当前存档的模型已更新。");
+  await changeSaveSettings("routes", {routes}, "模型路由已保存。");
 });
 submit("restore", async () => {
   const file = $("archive").files[0];
@@ -1229,6 +1900,7 @@ operation(null, async () => {
   }
   state.worlds = initial.worlds;
   state.demos = initial.demos ?? [];
+  state.personas = initial.personas ?? [];
   state.shared = initial.shared;
   state.inviteUntil = initial.invite_seconds ? Date.now() + initial.invite_seconds * 1000 : 0;
   $("owner-nav").hidden = false;
@@ -1246,7 +1918,8 @@ operation(null, async () => {
 window.setInterval(updateClock, 250);
 let traceRefreshing = false;
 window.setInterval(async () => {
-  if (!state.owner || !state.save || state.busy || traceRefreshing || $("admin").hidden || document.hidden) return;
+  if (!state.owner || !state.save || state.busy || traceRefreshing || $("play").hidden
+      || $("story-debug").hidden || document.hidden) return;
   traceRefreshing = true;
   try {
     await loadTrace();

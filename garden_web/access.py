@@ -1,7 +1,9 @@
-"""Owner access and live, non-persistent visitor reactions for the local service."""
+"""Owner sessions and live, non-persistent visitor reactions for the local service."""
 
 import json
+import sqlite3
 from collections import deque
+from contextlib import closing
 from hashlib import scrypt, sha256
 from hmac import compare_digest
 from http.cookies import CookieError, SimpleCookie
@@ -9,7 +11,7 @@ from math import ceil
 from queue import Full, Queue
 from secrets import token_bytes, token_urlsafe
 from threading import RLock
-from time import monotonic
+from time import monotonic, time
 
 from .runtime import atomic_text
 
@@ -31,12 +33,22 @@ def password_hash(password, salt):
     return scrypt(password.encode("utf-8"), salt=salt, n=2**15, r=8, p=1, maxmem=64 * 1024**2).hex()
 
 
+def session_digest(token):
+    if type(token) is str and len(token) == 43 and token.isascii():
+        return sha256(token.encode("ascii")).hexdigest()
+    return None
+
+
 class Access:
     def __init__(self, root):
         self.password = root / "owner_password.json"
         self.sharing = root / "guest_world.json"
         self.lock = RLock()
-        self.sessions = {}
+        self.session_db = root / "owner_sessions.sqlite3"
+        with closing(sqlite3.connect(self.session_db)) as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS owner_sessions (
+                digest TEXT PRIMARY KEY, expires REAL NOT NULL, password_salt TEXT NOT NULL
+            )""")
         self.listeners = set()
         self.reaction_times = deque(maxlen=6)
         self.failed_logins = []
@@ -69,28 +81,36 @@ class Access:
                 self.failed_logins.append(now)
                 raise LoginRequired("密码不正确")
             self.failed_logins.clear()
-            self.sessions = {token: session for token, session in self.sessions.items()
-                             if session[0] > now and session[1] == credentials["salt"]}
-            if len(self.sessions) >= 16:
-                del self.sessions[next(iter(self.sessions))]
             token = token_urlsafe(32)
-            self.sessions[token] = (now + SESSION_SECONDS, credentials["salt"])
+            issued = time()
+            with closing(sqlite3.connect(self.session_db)) as db, db:
+                db.execute("DELETE FROM owner_sessions WHERE expires <= ? OR password_salt != ?",
+                           (issued, credentials["salt"]))
+                db.execute("""DELETE FROM owner_sessions WHERE digest IN (
+                    SELECT digest FROM owner_sessions ORDER BY rowid DESC LIMIT -1 OFFSET 15
+                )""")
+                db.execute("INSERT INTO owner_sessions VALUES (?, ?, ?)",
+                           (session_digest(token), issued + SESSION_SECONDS, credentials["salt"]))
             return token
 
     def authenticated(self, token):
-        with self.lock:
-            session = self.sessions.get(token)
-            if session is None:
-                return False
-            credentials = self.credentials()
-            if session[0] <= monotonic() or not credentials or session[1] != credentials["salt"]:
-                self.sessions.pop(token, None)
-                return False
-            return True
+        digest = session_digest(token)
+        if digest is None or not self.session_db.is_file():
+            return False
+        credentials = self.credentials()
+        if not credentials:
+            return False
+        with closing(sqlite3.connect(self.session_db)) as db:
+            row = db.execute("""SELECT 1 FROM owner_sessions
+                                WHERE digest=? AND password_salt=? AND expires>?""",
+                             (digest, credentials["salt"], time())).fetchone()
+        return row is not None
 
     def logout(self, token):
-        with self.lock:
-            self.sessions.pop(token, None)
+        digest = session_digest(token)
+        if digest is not None and self.session_db.is_file():
+            with closing(sqlite3.connect(self.session_db)) as db, db:
+                db.execute("DELETE FROM owner_sessions WHERE digest=?", (digest,))
 
     def share(self, world):
         with self.lock:

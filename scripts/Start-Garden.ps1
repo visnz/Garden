@@ -3,7 +3,7 @@ param(
     [switch]$NoBrowser
 )
 $ErrorActionPreference = 'Stop'
-$root = $PSScriptRoot
+$root = Split-Path -Parent $PSScriptRoot
 $address = "http://127.0.0.1:$Port"
 $data = Join-Path $root 'data/local_mvp'
 $venv = Join-Path $root '.venv/Scripts/python.exe'

@@ -275,10 +275,10 @@ class LedgerTests(unittest.TestCase):
 
 
 class TemplateTests(unittest.TestCase):
-    def test_four_templates_and_three_demo_mods(self):
+    def test_four_templates_and_four_demo_mods(self):
         with redirect_stdout(io.StringIO()) as rendered:
             validate_directory(Path("templates"))
-        self.assertEqual(len(rendered.getvalue().splitlines()), 7)
+        self.assertEqual(len(rendered.getvalue().splitlines()), 8)
 
     def test_guided_requires_goal_and_location_refs_are_checked(self):
         example = load_template(Path("templates/demo_mods/traveler.yaml"))

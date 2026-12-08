@@ -1,0 +1,57 @@
+schema_version: '0.1'
+manifest:
+  mod_id: greenhouse_trial
+  name: 零号温室 · 测试模组
+  title_en: Greenhouse No. 0
+  version: 0.1-fixture
+  description: 列车进站时，箱里的黄铜铃自己响了一声。
+  language: zh-CN
+  narrative_mode: emergent_limited
+world:
+  premise: 四海为家的旅人携带一只内部可居住的魔法手提箱。家人可以在此共同生活、旅行、招待访客、接委托与收集奇物。
+  technology_and_magic: 统一的蒸汽朋克幻想文明与森林魔法。蒸汽列车是常见交通，家庭不拥有专属列车。奇异生命是普通居民，异常可各有条件、表现与边界。
+narrative:
+  tendencies:
+  - 舞台感
+  - 无厘头喜剧
+  - 真挚情感
+  - 异常融入日常
+  dramatic_tension: null
+  negative_event_probability: null
+constraints:
+  hard:
+  - 本模组没有跨时代或时空穿梭设定。
+  soft:
+  - 经裁定的局部时间静止等异常仍可存在。
+  - 允许长期停留和重访。
+  - 家庭可自主处理委托，生活无强制经营和金钱压力。
+story:
+  goals: []
+  conflicts: []
+  seeds: []
+opening:
+  text: 箱盖外，末班列车的轮子正一节节慢下来。彩玻璃把一小块绿光投到布偶猫的鼻尖上。女儿伸手去解窗扣，工作台上的黄铜铃却先响了一声。铃舌还搁在她手心里。猫睁开了眼睛。
+  location_id: glasshouse
+  start_time: null
+  known_locations: [platform]
+visual:
+  style: 法国新艺术运动、森林魔法与蒸汽朋克。花藤铁艺、植物曲线、黄铜铜绿、古董机械、彩色玻璃、温室和林间站台。
+life_forms: {}
+locations:
+- id: glasshouse
+  name: 箱中温室
+  neighbors:
+  - platform
+  exit_types: {platform: pocket}
+- id: platform
+  name: 林间站台
+  neighbors:
+  - glasshouse
+  exit_types: {glasshouse: pocket}
+residents: []
+items:
+- id: brass_bell
+  name: 黄铜铃
+  pickup:
+    location_id: glasshouse
+    quantity: 1

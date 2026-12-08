@@ -2,7 +2,7 @@ schema_version: '0.1'
 manifest:
   mod_id: windbell
   name: 风铃小镇
-  version: '0.2'
+  version: '0.3'
   description: 舒适的小镇，有面包店、图书馆、公园和车站；居民有自己的生活。
   language: zh-CN
   narrative_mode: emergent_limited
@@ -18,9 +18,10 @@ constraints:
 story:
   goals: []
   conflicts: []
-  seeds: []
+  seeds:
+  - 玛丽想在开门前挂回面包房被风吹落的招牌。她会先向邻居借梯子；没人帮忙时，她也会自己想办法。
 opening:
-  text: 初到小镇的角色闻到面包香，决定出去走走。
+  text: 林栗坐在窗边，把几张旧明信片按邮戳排开。门口响了两下，有人抱着一块被风吹落的木招牌。「你们这儿有短梯吗？我想换根挂绳，再把它挂回去。」
   location_id: home
   start_time: null
 visual:

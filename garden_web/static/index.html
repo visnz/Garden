@@ -13,7 +13,7 @@
     <a class="wordmark" href="/" aria-label="Garden 箱庭首页"><span class="mark" aria-hidden="true"></span>Garden <span class="wordmark-cn">箱庭</span></a>
     <nav id="owner-nav" aria-label="主导航" hidden>
       <button id="play-tab" class="nav active" aria-controls="play">游玩</button>
-      <button id="admin-tab" class="nav" aria-controls="admin">管理</button>
+      <button id="admin-tab" class="nav" aria-controls="admin">全局管理</button>
     </nav>
     <button id="session-action" class="quiet session-action" hidden>主人登录</button>
   </header>
@@ -35,7 +35,6 @@
       </div>
       <div id="guest-emoji" class="emoji-dock" aria-label="发送表情" role="group"></div>
     </section>
-    <p id="guest-feedback" class="notice" role="status" hidden></p>
   </main>
   <dialog id="login-dialog" aria-labelledby="login-title">
     <h2 id="login-title">主人登录</h2>
@@ -48,10 +47,84 @@
   </dialog>
   <dialog id="demo-dialog" aria-labelledby="demo-title">
     <h2 id="demo-title">选择试玩世界</h2>
-    <div id="demo-options" class="demo-options"></div>
+    <label>试玩世界<select id="entry-module"></select></label>
+    <p id="entry-description" class="muted"></p>
+    <label>玩家自设<select id="entry-persona"></select></label>
+    <details id="persona-editor"><summary>创建自设卡</summary>
+      <label>名字<input id="persona-name" maxlength="60"></label>
+      <label>身份<input id="persona-identity" maxlength="240"></label>
+      <label>种族<input id="persona-species" maxlength="80"></label>
+      <button id="persona-store" class="secondary">保存到自设库</button>
+    </details>
+    <label id="adaptation-row">本档身份（可留白）<input id="entry-adaptation" maxlength="240"></label>
+    <p role="status" id="entry-status"></p>
+    <button id="entry-confirm" class="primary">确认入场</button>
     <form method="dialog"><button class="quiet">关闭</button></form>
   </dialog>
-  <p id="reaction-toast" class="reaction-toast" role="status" hidden></p>
+  <aside class="notification-center" aria-label="全局通知">
+    <button id="clear-notifications" class="quiet" type="button" hidden>全部清除</button>
+    <div id="notifications" role="log" aria-live="polite" aria-relevant="additions"></div>
+    <p id="reaction-toast" class="reaction-toast" role="status" hidden></p>
+  </aside>
+  <dialog id="note-dialog" aria-labelledby="note-title">
+    <h2 id="note-title">在这里补写</h2>
+    <p id="note-time" class="muted"></p>
+    <form id="note-form">
+      <label>补写内容<textarea id="note-text" rows="4" maxlength="1000" required></textarea></label>
+      <p id="note-error" class="pending-error" role="status" hidden></p>
+      <div class="row">
+        <button class="primary" type="submit">保存原话</button>
+        <button id="close-note" class="quiet" type="button">取消</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="save-settings-dialog" aria-labelledby="save-settings-title">
+    <div class="trace-head">
+      <div><h2 id="save-settings-title">存档设置</h2><p id="settings-world" class="muted"></p></div>
+      <form method="dialog"><button class="quiet">关闭</button></form>
+    </div>
+    <section class="save-settings-section">
+      <h3>模型</h3>
+      <form id="routing">
+        <div class="fields"><label>角色<select id="route-character"></select></label><label>世界<select id="route-world"></select></label></div>
+        <button class="primary">保存路由</button>
+      </form>
+    </section>
+    <section class="save-settings-section">
+      <h3>文风</h3>
+      <form id="narration-form">
+        <div class="fields narration-fields">
+          <label>
+            <span class="narration-label">接梗与电波感 <output id="playfulness-label"></output></span>
+            <input id="narration-playfulness" type="range" min="0" max="100" step="5" value="50">
+          </label>
+          <label>
+            <span class="narration-label">回复篇幅 <output id="length-label"></output></span>
+            <input id="narration-length" type="range" min="0" max="100" step="5" value="50">
+          </label>
+        </div>
+        <label class="check"><input type="checkbox" id="narration-emoji">允许角色使用 Emoji</label>
+        <button class="primary">保存叙事设置</button>
+      </form>
+    </section>
+    <p id="save-settings-feedback" role="status" hidden></p>
+  </dialog>
+  <dialog id="bubble-dialog" aria-labelledby="bubble-title">
+    <h2 id="bubble-title">气泡颜色</h2>
+    <form id="bubble-form">
+      <div id="bubble-preview" class="bubble-preview" aria-label="气泡预览">
+        <strong id="bubble-person"></strong>
+        <p>气泡预览</p>
+      </div>
+      <div id="bubble-swatches" class="bubble-swatches" role="group" aria-label="预设气泡颜色"></div>
+      <label class="bubble-picker">自选颜色 <input id="bubble-color" type="color" value="#eaf5ff"></label>
+      <div class="row">
+        <button class="primary" type="submit">保存</button>
+        <button id="bubble-default" class="quiet" type="button">恢复默认</button>
+        <button id="bubble-cancel" class="quiet" type="button">取消</button>
+      </div>
+    </form>
+  </dialog>
   <div id="owner-shell" class="layout" hidden>
     <aside class="sidebar">
       <details id="save-drawer" open>
@@ -71,7 +144,6 @@
       </details>
     </aside>
     <main>
-      <p id="notice" class="notice" role="status" hidden></p>
       <section id="play">
         <div id="empty" class="empty">
           <div class="pond" aria-hidden="true"></div>
@@ -89,9 +161,12 @@
               <p id="cast" class="muted"></p>
               <p id="route-caption" class="muted"></p>
             </div>
-            <button id="advance" class="debug-action" title="手动推进世界一小时并运行一轮，用于试玩和调试模组">
-              <span>调试</span>推进一小时
-            </button>
+            <div class="scene-actions">
+              <button id="save-settings" class="secondary" type="button" aria-haspopup="dialog">存档设置</button>
+              <button id="advance" class="debug-action" title="手动推进世界一小时并运行一轮，用于试玩和调试模组">
+                <span>调试</span>推进一小时
+              </button>
+            </div>
           </header>
           <div class="play-space" id="play-space" data-collection-open="false">
             <nav class="story-tabs" aria-label="故事记录">
@@ -102,6 +177,7 @@
               <div class="story-options">
                 <button id="relative-time" class="quiet" type="button" aria-pressed="false">相对时间</button>
                 <button id="collection-toggle" class="secondary" aria-controls="collection" aria-expanded="false">查阅资料</button>
+                <button id="debug-toggle" class="quiet" type="button" aria-controls="story-debug" aria-expanded="false">回合调试</button>
               </div>
             </nav>
             <div id="story-scroll" class="story-scroll" role="region" aria-label="游玩记录" tabindex="0">
@@ -127,6 +203,31 @@
                 <section id="map" aria-label="已知地点图" hidden></section>
                 <section id="items" aria-label="物品栏" hidden></section>
               </div>
+              <details id="server-log" class="server-log">
+                <summary>诊断日志</summary>
+                <div class="server-log-tools">
+                  <button id="copy-server-log" class="secondary" type="button">复制日志</button>
+                  <a id="download-server-log" class="quiet" href="/api/server-log?download=1" download>下载 JSON</a>
+                </div>
+                <p id="server-log-feedback" class="muted" role="status" hidden></p>
+                <details id="server-log-inspect" class="server-log-inspect">
+                  <summary>查看最近记录</summary>
+                  <div class="server-log-tools">
+                    <span class="muted">全部存档 · 最近 120 条</span>
+                    <button id="refresh-server-log" class="quiet" type="button">刷新</button>
+                  </div>
+                  <ol id="server-log-entries" class="server-log-entries"></ol>
+                </details>
+              </details>
+            </aside>
+            <aside id="story-debug" aria-labelledby="story-debug-title" hidden>
+              <div class="collection-heading trace-head">
+                <h2 id="story-debug-title">回合调试</h2>
+                <button id="refresh-story-debug" class="quiet" type="button">刷新</button>
+              </div>
+              <div id="story-debug-scroll" tabindex="0" role="region" aria-label="回合调试记录">
+                <ol id="story-debug-list" class="trace-list"></ol>
+              </div>
             </aside>
             <form id="composer" class="composer">
               <label class="sr-only" for="message">写下行动或提问</label>
@@ -134,19 +235,23 @@
               <div class="compose-actions">
                 <div><span id="channel-hint" class="muted">第三人称 RP · ((问题)) 或（（问题））问旁白</span>
                 <span class="key-hint">Enter 发送 · Shift+Enter 换行</span></div>
-                <button class="primary" id="send" type="submit">发送</button>
+                <div class="compose-buttons">
+                  <button class="quiet" id="write-note" type="button">只记原话</button>
+                  <button class="primary" id="send" type="submit">发送</button>
+                </div>
               </div>
             </form>
           </div>
         </div>
       </section>
       <section id="admin" hidden>
-        <header class="admin-head"><h1>管理</h1></header>
+        <header class="admin-head"><h1>全局管理</h1></header>
         <section class="panel">
           <h2>访客观览</h2>
           <p id="shared-world" class="muted">尚未开放存档。</p>
           <div class="row">
-            <button id="share-current" class="secondary">公开当前存档</button>
+            <label>观览存档<select id="share-world"></select></label>
+            <button id="share-current" class="secondary">公开所选存档</button>
             <button id="stop-sharing" class="quiet" hidden>停止公开</button>
           </div>
           <div class="invite-panel">
@@ -166,27 +271,22 @@
           <form id="model-form">
             <div class="fields">
               <label>供应商<select id="provider"><option value="deepseek">DeepSeek</option><option value="bailian">阿里云百炼</option><option value="custom">自定义 OpenAI-compatible</option></select></label>
-              <label>档位名称<input id="profile-id" required maxlength="60" placeholder="例如 ds-flash"></label>
-              <label class="wide">Base URL<input id="endpoint" required type="url" maxlength="400"></label>
+              <label>档位名称<input id="profile-id" required maxlength="60" pattern="[a-z][a-z0-9_\-]*" title="以小写字母开头，可用小写字母、数字、短横线和下划线" placeholder="例如 claude-sonnet"></label>
+              <label class="wide">Base URL<input id="endpoint" required type="url" maxlength="400" placeholder="例如 https://api.example.com/v1"></label>
               <label>模型 ID<input id="model-id" required maxlength="150"></label>
               <label>API Key<input id="key" type="password" autocomplete="new-password" maxlength="600" placeholder="填写或更新本机密钥"></label>
+              <div class="wide row model-catalog-row"><button id="load-model-catalog" type="button" class="secondary">获取模型列表</button><label id="model-catalog-field" hidden>网关模型<select id="model-catalog"></select></label></div>
             </div>
             <label class="check"><input id="json-mode" type="checkbox" checked>支持 JSON 模式</label>
-            <div class="row"><button class="primary">保存接入</button><span id="key-state" class="muted"></span></div>
+            <div class="row"><button class="primary">保存接入</button><button id="check-draft" class="secondary">测试当前填写</button><span id="key-state" class="muted" aria-live="polite"></span></div>
           </form>
-          <div class="row check-call"><label>连接测试<select id="check-profile"></select></label><button id="check-model" class="secondary">测试连接</button></div>
+          <div class="row check-call"><label>已保存档位<select id="check-profile"></select></label><button id="check-model" class="secondary">测试所选档位</button></div>
         </section>
         <section class="panel">
           <h2>调用记录</h2>
           <div id="usage" class="usage"></div>
+          <label class="check"><input id="confirm-model-calls" type="checkbox">调用真实模型前弹窗确认</label>
           <p class="muted">价格与预算暂缓。真实模型目前由手动操作触发。</p>
-        </section>
-        <section class="panel" id="route-panel" hidden>
-          <h2>当前存档的模型</h2>
-          <form id="routing">
-            <div class="fields"><label>角色<select id="route-character"></select></label><label>世界<select id="route-world"></select></label></div>
-            <button class="primary">保存路由</button>
-          </form>
         </section>
         <section class="panel">
           <h2>时间显示</h2>
@@ -198,30 +298,6 @@
             </select></label>
             <button class="primary">保存时区</button>
           </form>
-        </section>
-        <section class="panel" id="narration-panel" hidden>
-          <h2>当前世界的叙事设置</h2>
-          <form id="narration-form">
-            <div class="fields narration-fields">
-              <label>
-                <span class="narration-label">接梗与电波感 <output id="playfulness-label"></output></span>
-                <input id="narration-playfulness" type="range" min="0" max="100" step="5" value="50">
-              </label>
-              <label>
-                <span class="narration-label">回复篇幅 <output id="length-label"></output></span>
-                <input id="narration-length" type="range" min="0" max="100" step="5" value="50">
-              </label>
-            </div>
-            <label class="check"><input type="checkbox" id="narration-emoji">允许角色使用 Emoji</label>
-            <button class="primary">保存叙事设置</button>
-          </form>
-        </section>
-        <section class="panel" id="trace-panel" hidden>
-          <div class="trace-head">
-            <div><h2>回合调试</h2><p id="trace-world" class="muted"></p></div>
-            <button id="refresh-trace" class="secondary">刷新调用</button>
-          </div>
-          <ol id="trace-list" class="trace-list" aria-live="polite"></ol>
         </section>
         <section class="panel" id="draft-panel">
           <h2>模组与角色草稿</h2>

@@ -142,6 +142,10 @@ def validate_mod(obj, draft=False):
         if key in obj and type(obj[key]) is not list:
             raise TemplateError(f"{key} 必须是列表")
     locations = ids(obj.get("locations", []), "locations")
+    known = opening.get("known_locations", [])
+    if type(known) is not list or any(type(ref) is not str or ref not in locations
+                                      or locations[ref].get("visibility", "public") != "public" for ref in known):
+        raise TemplateError("opening.known_locations 必须引用公开地点")
     residents = ids(obj.get("residents", []), "residents")
     items = ids(obj.get("items", []), "items")
     for item in items.values():
@@ -159,6 +163,11 @@ def validate_mod(obj, draft=False):
         if type(neighbors) is not list or any(type(ref) is not str or ref not in locations or ref == loc
                                               for ref in neighbors):
             raise TemplateError(f"locations.{loc} 的相邻地点无效")
+        exit_types = locations[loc].get("exit_types", {})
+        if type(exit_types) is not dict or any(target not in neighbors or type(kind) is not str
+                                               or kind not in {"walk", "portal", "pocket"}
+                                               for target, kind in exit_types.items()):
+            raise TemplateError(f"locations.{loc}.exit_types 需要为相邻地点标记 walk、portal 或 pocket")
         trail, cursor = set(), loc
         while cursor is not None:
             if type(cursor) is not str or cursor not in locations:

@@ -107,20 +107,24 @@ class WorldStore:
 
     def apply_batch(self, owner, world, expected, entries):
         """Validate and append a whole turn in one SQLite transaction."""
+        with self.connect(write=True) as db:
+            return self.append_batch(db, owner, world, expected, entries)
+
+    def append_batch(self, db, owner, world, expected, entries):
+        """Append a whole turn inside the caller's write transaction."""
         if type(expected) is not int:
             raise ValueError("存档版本需要整数")
-        with self.connect(write=True) as db:
-            replay = self.get_in(db, owner, world)
-            commands = [command for command, _ in entries]
-            if not commands or len(commands) != len(set(commands)):
-                raise ValueError("同一批次的命令 ID 必须非空且唯一")
-            if any(command in replay.commands for command in commands):
-                if all(command in replay.commands and replay.commands[command]["event"] == event
-                       for command, event in entries):
-                    return []
-                raise ValueError("命令 ID 与既有批次冲突")
-            records = [replay.append(command, expected + offset, event)
-                       for offset, (command, event) in enumerate(entries)]
-            for record in records:
-                self.insert(db, owner, world, record)
-            return records
+        replay = self.get_in(db, owner, world)
+        commands = [command for command, _ in entries]
+        if not commands or len(commands) != len(set(commands)):
+            raise ValueError("同一批次的命令 ID 必须非空且唯一")
+        if any(command in replay.commands for command in commands):
+            if all(command in replay.commands and replay.commands[command]["event"] == event
+                   for command, event in entries):
+                return []
+            raise ValueError("命令 ID 与既有批次冲突")
+        records = [replay.append(command, expected + offset, event)
+                   for offset, (command, event) in enumerate(entries)]
+        for record in records:
+            self.insert(db, owner, world, record)
+        return records

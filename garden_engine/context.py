@@ -19,14 +19,31 @@ def event_view(rec):
     record = {"id": rec["id"], "clock": rec["clock"]}
     if payload["op"] == "player_rp":
         record.update(actor="player", kind="rp", text=payload["text"])
+        if "move_to" in payload:
+            record["target"] = payload["move_to"]
     else:
         record.update(actor=payload["actor"], **select(payload["proposal"], ("kind", "target", "detail", "text")))
     return record
 
 
 def role_view(replay, viewer, *, public_only=False, limit=4):
-    events = [r for r in replay.events if event_visible(r, viewer, public_only)]
+    events = [r for r in replay.events if event_visible(r, viewer, public_only) and not replay.is_note(r)]
     return [event_view(rec) for rec in events[-limit:]]
+
+
+def player_notes(replay):
+    notes = []
+    latest = "opening"
+    for row in replay.events:
+        if replay.is_note(row):
+            if row["id"] not in replay.deleted_notes:
+                after = row["event"].get("after")
+                clock = replay.records[after]["clock"] if after in replay.records else (
+                    replay.locked["start"] if after == "opening" else row["clock"])
+                notes.append({"id": row["id"], "after": after or latest, "clock": clock, "text": row["event"]["text"]})
+        elif event_visible(row, "player", public_only=True):
+            latest = row["id"]
+    return notes
 
 
 def with_knowledge(record, knowledge, ref="id"):
@@ -68,7 +85,7 @@ def recall_events(replay, viewer, entities, query, recent):
     seen = {event_content(record) for record in recent}
     candidates = []
     for index, raw in enumerate(replay.events):
-        if raw["id"] in recent_ids or not event_visible(raw, viewer):
+        if raw["id"] in recent_ids or not event_visible(raw, viewer) or replay.is_note(raw):
             continue
         record = event_view(raw)
         linked = record.get("target") in focus
@@ -111,14 +128,21 @@ def build_context(replay, task, *, actor=None, scene_input=None, character_propo
         actor_data["life_form"] = {**mod.get("life_forms", {}).get(form_id, {}), **card.get("life_form", {})}
     world_data = select(mod.get("world", {}), ("premise", "era", "culture", "technology_and_magic", "atmosphere"))
     allowed_mod = {"world": world_data, "constraints": select(mod["constraints"], ("hard", "soft")),
+                   "id": mod["manifest"]["mod_id"], "version": mod["manifest"]["version"],
                    "narrative_mode": mod["manifest"]["narrative_mode"], "narrative": mod.get("narrative", {})}
     knowledge = replay.event_knowledge.get(viewer)
     recent = role_view(replay, viewer)
     memory = {"events": [with_knowledge({**record, "text": record["text"][:240]}, knowledge) for record in recent],
               "private_notes": card.get("private_seeds", []), "developments": {}}
+    notes = player_notes(replay)[-4:]
+    if notes:
+        memory["player_notes"] = [{"clock": note["clock"], "text": note["text"][:240]} for note in notes]
     if viewer == "world":
         memory["private_notes"] = mod.get("world_private", [])
         allowed_mod["story_goals"] = mod["story"]["goals"]
+        seeds = mod["story"].get("seeds")
+        if isinstance(seeds, list) and seeds:
+            allowed_mod["story_seeds"] = [seed[:180] for seed in seeds[:4] if isinstance(seed, str)]
     source_ids = {event["id"] for event in recent}
     public_sources = {r["id"] for r in replay.events if event_visible(r, "player", public_only=True)}
     visible_entities = [select(e, ("id", "name", "kind", "aliases")) for e in state["entities"].values()
@@ -179,10 +203,14 @@ def build_context(replay, task, *, actor=None, scene_input=None, character_propo
         current["valid_refs"] = sorted(refs)
         current["public_refs"] = sorted(refs & public_sources)
         messages = build_messages(task, mod=allowed_mod, actor=actor_data, memory=memory, current=current, style=style)
-        if not recalled or input_bytes is None or len(encode(messages).encode("utf-8")) <= input_bytes:
+        if input_bytes is None or len(encode(messages).encode("utf-8")) <= input_bytes:
             return messages
-        # Remove the least relevant older excerpt before touching the normal context.
-        recalled.pop()
+        if recalled:
+            recalled.pop()
+        elif memory.get("player_notes"):
+            memory["player_notes"].pop(0)
+        else:
+            return messages
 
 
 def public_entities(replay):

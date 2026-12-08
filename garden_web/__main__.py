@@ -21,14 +21,25 @@ from garden_engine.backup import LIMIT, pack_save
 from garden_engine.store import NotFound, validate_scope
 
 from .access import INVITE_SECONDS, REACTIONS, SESSION_SECONDS, Access, LoginRequired, TooFrequent, cookie_value
-from .game import OWNER, Garden
-from .runtime import atomic_text
+from .game import JOB_ID, OWNER, Garden
+from .runtime import atomic_text, utc
 
 
 PACKAGE = Path(__file__).resolve().parent
 ASSETS = {"/": ("index.html", "text/html"), "/style.css": ("style.css", "text/css"),
           "/app.js": ("app.js", "text/javascript"), "/message.mjs": ("message.mjs", "text/javascript")}
 MAX_BODY = LIMIT * 4 // 3 + 16384
+LOG_READS = {"init", "history", "export", "draft", "models"}
+LOG_POLLING = {"save", "trace", "directory", "reactions", "guest"}
+LOG_WRITES = {"login", "logout", "reaction", "join", "shutdown", "share", "invitation", "models", "model-catalog",
+              "check", "draft", "personas", "display", "create", "ooc", "queue-rp", "discard-rp", "record-failed-rp",
+              "write-note", "remove-note", "move-player", "turn", "lifecycle", "narration", "routes", "restore"}
+LOG_WORLD_WRITES = {"create", "share", "ooc", "queue-rp", "discard-rp", "record-failed-rp", "write-note",
+                    "remove-note", "move-player", "turn", "lifecycle", "narration", "routes", "restore"}
+
+
+class StalePageToken(PermissionError):
+    pass
 
 
 class BoundedServer(ThreadingHTTPServer):
@@ -60,6 +71,7 @@ class BoundedServer(ThreadingHTTPServer):
             self.request_slots.release()
 
 class LocalServer(BoundedServer):
+    daemon_threads = False
 
     def __init__(self, port, garden):
         self.garden = garden
@@ -127,14 +139,16 @@ class LocalServer(BoundedServer):
         while not self.stopping.wait(2):
             try:
                 self.garden.run_pending()
-            except (ValueError, OSError, sqlite3.Error):
+            except (ValueError, OSError, sqlite3.Error) as error:
+                self.garden.diagnostics.write("service", "scheduler", "error", exception=type(error).__name__)
                 continue
 
     def autonomy(self):
         while not self.stopping.wait(20):
             try:
                 self.garden.run_due()
-            except (ValueError, OSError, sqlite3.Error):
+            except (ValueError, OSError, sqlite3.Error) as error:
+                self.garden.diagnostics.write("service", "autonomy", "error", exception=type(error).__name__)
                 continue
 
     def close_service(self):
@@ -149,6 +163,7 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def send(self, status, body, content_type, *, download=None, cookie=None):
+        self.record_request(status)
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
@@ -198,8 +213,12 @@ class Handler(BaseHTTPRequestHandler):
         header = "X-Garden-Control" if control else "X-Garden-Token"
         expected = self.server.control_token if control else self.server.token
         given = self.headers.get(header, "").encode()
-        if self.headers.get("Origin") != f"http://{host}" or not hmac.compare_digest(given, expected.encode()):
+        if self.headers.get("Origin") != f"http://{host}":
             raise PermissionError("请求需要来自当前 Garden 页面")
+        if not hmac.compare_digest(given, expected.encode()):
+            if not control:
+                raise StalePageToken()
+            raise PermissionError("服务控制令牌无效")
 
     def read_body(self, limit=MAX_BODY):
         if self.headers.get_content_type() != "application/json":
@@ -227,7 +246,23 @@ class Handler(BaseHTTPRequestHandler):
         if path not in anonymous and not self.is_owner():
             self.drain_small_body()
             raise LoginRequired("请先登录玩家模式")
-        return self.actions(path, self.read_body(4096 if path in anonymous else MAX_BODY))
+        obj = self.read_body(4096 if path in anonymous else MAX_BODY)
+        if path.removeprefix("/api/") in LOG_WORLD_WRITES:
+            self.request_scope(obj)
+        return self.actions(path, obj)
+
+    def request_scope(self, values):
+        world = values.get("world")
+        if world is not None:
+            try:
+                validate_scope(OWNER, world)
+            except ValueError:
+                pass
+            else:
+                self.request_fields["world"] = world
+        job = values.get("job")
+        if isinstance(job, str) and JOB_ID.fullmatch(job):
+            self.request_fields["job"] = job
 
     def drain_small_body(self):
         # Drain small rejected POSTs so Windows can deliver the HTTP response before closing.
@@ -237,19 +272,30 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
     def dispatch(self, mutation):
+        self.request_started = monotonic()
+        self.request_path = ""
+        self.request_fields = {}
         try:
             self.host()
             url = urlsplit(self.path)
+            path = url.path
+            self.request_path = path
             if mutation:
-                result = self.post(url.path)
+                result = self.post(path)
             else:
-                result = self.query(url.path, {k: v[0] for k, v in parse_qs(url.query).items()})
+                query = {k: v[0] for k, v in parse_qs(url.query).items()}
+                if path in {"/api/save", "/api/history", "/api/directory", "/api/trace", "/api/export"}:
+                    self.request_scope(query)
+                result = self.query(path, query)
             if result is not None:
                 self.reply(200, result)
         except LoginRequired as exc:
             self.reply(401, {"error": str(exc)})
         except TooFrequent as exc:
             self.reply(429, {"error": str(exc)})
+        except StalePageToken:
+            self.drain_small_body()
+            self.reply(403, {"error": "页面的会话校验已更新，请重试。", "code": "stale_token"})
         except PermissionError:
             self.reply(403, {"error": "此请求未通过本机访问校验"})
         except NotFound:
@@ -261,6 +307,16 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(400, {"error": str(exc)})
         except (OSError, TypeError, KeyError, sqlite3.Error):
             self.reply(400, {"error": "请求字段或本地存储无效"})
+
+    def record_request(self, status):
+        path = self.request_path
+        action = path.removeprefix("/api/")
+        if ((self.command == "POST" and action in LOG_WRITES) or
+                (self.command == "GET" and (action in LOG_READS or action in LOG_POLLING and status >= 400))):
+            console = getattr(self.server, "console", self.server)
+            console.garden.diagnostics.write("http", f"{self.command} {path}", "ok" if status < 400 else "error",
+                                             http_status=status, seconds=round(monotonic() - self.request_started, 3),
+                                             **self.request_fields)
 
     def asset(self, path):
         data, mime = self.server.assets[path]
@@ -279,12 +335,20 @@ class Handler(BaseHTTPRequestHandler):
                       "timezone": garden.display_timezone}
             if owner:
                 shared = access.shared
-                result.update(worlds=garden.worlds(), demos=garden.demos(), shared=shared["world"] if shared else None,
+                result.update(worlds=garden.worlds(), demos=garden.demos(), personas=garden.personas(), shared=shared["world"] if shared else None,
                               invite_seconds=access.invite_status())
             return result
         if path == "/api/guest":
             return self.server.guest()
         self.require_owner()
+        if path == "/api/server-log":
+            log = garden.server_log()
+            if query.get("download") == "1":
+                name = "garden-diagnostics-" + utc().strftime("%Y%m%d-%H%M%SZ") + ".json"
+                self.send(200, json.dumps(log, ensure_ascii=False, indent=2).encode("utf-8"),
+                          "application/json; charset=utf-8", download=name)
+                return None
+            return log
         if path == "/api/reactions":
             return self.reaction_stream()
         if path == "/api/models":
@@ -371,16 +435,21 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("请选择生成或撤销邀请")
         if path == "/api/models":
             return garden.models.save(obj)
+        if path == "/api/model-catalog":
+            return {"models": garden.models.catalog(obj)}
         if path == "/api/check":
-            return garden.models.check(obj.get("profile", "mock"), consent=obj.get("consent") is True)
+            return garden.models.check(obj.get("profile", "mock"), draft=obj.get("draft"),
+                                       consent=obj.get("consent") is True)
         if path == "/api/draft":
             return garden.save_draft(obj.get("kind"), obj.get("text"), obj.get("public_profile"))
+        if path == "/api/personas":
+            return garden.save_persona(obj.get("name"), obj.get("identity", ""), obj.get("species", ""))
         if path == "/api/display":
             return garden.set_display_timezone(obj.get("timezone"))
         world = obj.get("world")
         validate_scope(OWNER, world)
         if path == "/api/create":
-            return garden.create(world, obj.get("source"))
+            return garden.create(world, obj.get("source"), obj.get("persona"), obj.get("adaptation"))
         if path == "/api/ooc":
             return garden.ooc(world, obj.get("text"), consent=obj.get("consent") is True)
         if path == "/api/queue-rp":
@@ -388,11 +457,20 @@ class Handler(BaseHTTPRequestHandler):
                                      consent=obj.get("consent") is True, routes=obj.get("routes"))
         if path == "/api/discard-rp":
             return garden.discard_rp(world, obj.get("job"))
+        if path == "/api/record-failed-rp":
+            return garden.record_failed_rp(world, obj.get("job"))
+        if path == "/api/write-note":
+            return garden.write_note(world, obj.get("job"), obj.get("text"), obj.get("after"))
+        if path == "/api/remove-note":
+            return garden.remove_note(world, obj.get("target"))
+        if path == "/api/move-player":
+            return garden.move_player(world, obj.get("version"), obj.get("target"))
         if path == "/api/turn":
             if obj.get("kind") not in ("rp", "advance"):
                 raise ValueError("此接口仅接受 RP 和手动推进")
             return garden.turn(world, obj["kind"], obj.get("job"), obj.get("version"),
-                               text=obj.get("text"), minutes=obj.get("minutes"), consent=obj.get("consent") is True)
+                               text=obj.get("text"), minutes=obj.get("minutes"), consent=obj.get("consent") is True,
+                               sent_at=utc() if obj["kind"] == "rp" else None)
         if path == "/api/lifecycle":
             return garden.lifecycle(world, obj.get("status"), obj.get("version"))
         if path == "/api/narration":
@@ -479,16 +557,23 @@ def main():
     garden = Garden(args.root, args.data)
     with LocalServer(args.port, garden) as server:
         atomic_text(server.control_file(), server.control_token)
+        workers = []
         if not args.no_scheduler:
-            Thread(target=server.scheduler, name="garden-scheduler", daemon=True).start()
-            Thread(target=server.autonomy, name="garden-autonomy", daemon=True).start()
+            workers = [Thread(target=server.scheduler, name="garden-scheduler"),
+                       Thread(target=server.autonomy, name="garden-autonomy")]
+            for worker in workers:
+                worker.start()
         print(f"Garden ready http://127.0.0.1:{server.server_address[1]}/", flush=True)
+        garden.diagnostics.write("service", "start", "ok", pid=os.getpid(), port=server.server_address[1])
         try:
             server.serve_forever()
         except KeyboardInterrupt:
             pass
         finally:
             server.stopping.set()
+            for worker in workers:
+                worker.join()
+            garden.diagnostics.write("service", "stop", "ok", pid=os.getpid(), port=server.server_address[1])
             server.control_file().unlink(missing_ok=True)
 
 

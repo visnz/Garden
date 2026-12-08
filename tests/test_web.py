@@ -5,7 +5,7 @@ from datetime import timedelta
 from http.client import HTTPConnection
 from pathlib import Path
 from threading import Thread
-from time import monotonic
+from time import monotonic, time
 from unittest import TestCase, skipUnless
 from unittest.mock import patch
 from urllib.request import urlopen
@@ -19,7 +19,7 @@ from garden_engine.store import NotFound
 from garden_eval.emergent import ACTOR, fixture_definition
 from garden_eval.templates import load_template
 from garden_web.__main__ import LocalServer
-from garden_web.access import INVITE_SECONDS
+from garden_web.access import INVITE_SECONDS, SESSION_SECONDS
 from garden_web.game import Garden, mock_story
 from garden_web.runtime import KeyVault
 
@@ -55,6 +55,132 @@ class WebTests(TestCase):
         self.folder = self.enterContext(temporary_fixture())
         self.engine = Garden(Path.cwd(), self.folder, vault=SimulatedVault())
         self.created = self.engine.create("trial", "trial")
+
+    def test_greenhouse_persona_prologue_and_two_residents_survive_restart(self):
+        persona = self.engine.save_persona("青芽", "园丁", "树灵")
+        world = self.engine.create("glass", "greenhouse_trial", persona["id"], "检票员")
+        self.assertEqual([r["text"] for r in world["history"]], [world["opening"]])
+        reply = self.engine.turn("glass", "rp", "glass-rp1", world["version"], text="青芽伸手让布偶猫闻一闻。")
+        self.assertIn("布偶猫", [r["speaker"] for r in reply["history"][1:]])
+        advanced = self.engine.turn("glass", "advance", "glass-advance", reply["version"], minutes=30)
+        self.assertIn("女儿", [r["speaker"] for r in advanced["history"][len(reply["history"]):]])
+        resumed = Garden(Path.cwd(), self.folder, vault=SimulatedVault())
+        self.assertEqual(resumed.status("glass")["history"], advanced["history"])
+        self.assertEqual(resumed.personas()[0]["identity"], "园丁")
+        locked = resumed.store.load("local", "glass").locked
+        self.assertEqual((locked["player"]["name"], locked["player"]["identity"]), ("青芽", "检票员"))
+        self.assertIn("黄铜铃", [item["name"] for item in locked["mod"]["items"]])
+
+    def test_scene_keeps_two_responses_under_their_actors_and_world_text_separate(self):
+        self.engine.create("glass", "greenhouse_trial")
+        locked = self.engine.store.load("local", "glass").locked
+        locked["actors"]["daughter"]["private_seeds"] = ["女儿独自知道的校验暗号"]
+        self.engine.admin().create("ensemble", locked)
+        requests = []
+
+        def simulated(messages):
+            data = json.loads(messages[1]["content"])
+            requests.append(data)
+            response = mock_story(messages)
+            if not data["actor"]:
+                verdict = {"decision": "allow", "reason": "现场允许",
+                           "initiative": {"kind": "observe", "target": "glasshouse", "detail": "微风穿过窗缝",
+                                          "text": "一缕凉风穿过窗缝，桌边的纸轻轻响了一声。",
+                                          "visibility": "public", "refs": []}}
+                response["body"]["choices"][0]["message"]["content"] = json.dumps(verdict)
+            elif data["current"]["turn"].get("secondary_response") and "安静" in data["current"]["input"]["text"]:
+                response["body"]["choices"][0]["message"]["content"] = '{"kind":"pass"}'
+            return response
+
+        self.engine.models.mock.responder = simulated
+        save = self.engine.status("ensemble")
+        played = self.engine.turn("ensemble", "rp", "joint-rp", save["version"], text="行旅人招呼女儿和布偶猫。")
+        self.assertEqual([row["speaker"] for row in played["history"]], ["行旅人", "女儿", "布偶猫", "世界"])
+        self.assertIn("凉风", played["history"][-1]["text"])
+        primary, support, world = requests
+        self.assertTrue(primary["current"]["turn"]["brief_reply"])
+        self.assertTrue(support["current"]["turn"]["brief_reply"])
+        self.assertEqual(support["current"]["turn"]["scene_preview"]["speaker"], "女儿")
+        self.assertNotIn("女儿独自知道的校验暗号", json.dumps(support, ensure_ascii=False))
+        self.assertEqual(world["current"]["turn"]["supporting_proposal"]["actor"], "ragdoll")
+        self.assertEqual(played["call_marks"][played["history"][-2]["id"]][0]["role"], "support")
+        quiet = self.engine.turn("ensemble", "rp", "quiet-rp", played["version"],
+                                 text="行旅人对女儿和布偶猫示意先安静一下。")
+        self.assertEqual([row["speaker"] for row in quiet["history"][len(played["history"]):]],
+                         ["行旅人", "女儿", "世界"])
+
+    def test_world_cannot_put_an_offsite_character_back_into_an_rp_scene(self):
+        save = self.engine.create("glass", "greenhouse_trial")
+        self.engine.store.apply("local", "glass", "daughter-at-platform", save["version"], event(
+            "daughter", kind="move", target="platform", detail="到站台查看", text="女儿走向林间站台。"))
+        requests = []
+
+        def simulated(messages):
+            data = json.loads(messages[1]["content"])
+            requests.append(data)
+            response = mock_story(messages)
+            if not data["actor"]:
+                verdict = {"decision": "allow", "reason": "现场允许",
+                           "initiative": {"kind": "local_event", "target": "glasshouse", "detail": "窗边的声响",
+                                          "text": "女儿的手还搭在窗扣上。她偏过头。「它刚才响了。」",
+                                          "visibility": "public", "refs": []}}
+                response["body"]["choices"][0]["message"]["content"] = json.dumps(verdict)
+            return response
+
+        self.engine.models.mock.responder = simulated
+        save = self.engine.status("glass")
+        played = self.engine.turn("glass", "rp", "offsite-rp", save["version"], text="行旅人想起女儿，转头看看布偶猫。")
+        self.assertEqual([row["speaker"] for row in played["history"][2:]], ["行旅人", "布偶猫"])
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(requests[-1]["current"]["turn"]["actor_positions"]["daughter"], "platform")
+        self.assertEqual(self.engine.store.load("local", "glass").state["position"]["daughter"], "platform")
+
+    def test_player_travel_is_committed_only_after_world_approval_and_routes_rp_to_destination(self):
+        self.engine.create("glass", "greenhouse_trial")
+        save = self.engine.status("glass")
+        self.engine.store.apply("local", "glass", "daughter-outside", save["version"], event(
+            "daughter", kind="move", target="platform", detail="到站台查看", text="女儿走向林间站台。"))
+        original = self.engine.status("glass")
+        decisions = iter(("allow", "reject", "allow"))
+        requests = []
+
+        def simulate(messages):
+            data = json.loads(messages[1]["content"])
+            requests.append(data)
+            response = mock_story(messages)
+            if not data["actor"]:
+                response["body"]["choices"][0]["message"]["content"] = json.dumps({
+                    "decision": next(decisions), "reason": "现场裁定", "initiative": None})
+            return response
+
+        self.engine.models.mock.responder = simulate
+        speech = self.engine.turn("glass", "rp", "quoted-place", original["version"],
+                                  text="行旅人说：「我走到林间站台。」")
+        self.assertEqual(speech["history"][-1]["speaker"], "布偶猫")
+        self.assertEqual(self.engine.store.load("local", "glass").state["position"]["player"], "glasshouse")
+        line = "行旅人离开箱子走到林间站台坐下。"
+        refused = self.engine.turn("glass", "rp", "player-denied", speech["version"], text=line)
+        self.assertTrue(refused["rejected"])
+        self.assertEqual(refused["history"], speech["history"])
+        self.assertEqual(self.engine.store.load("local", "glass").state["position"]["player"], "glasshouse")
+        moved = self.engine.turn("glass", "rp", "player-arrived", speech["version"], text=line)
+        self.assertEqual([row["speaker"] for row in moved["history"][-2:]], ["行旅人", "女儿"])
+        self.assertEqual(requests[-1]["current"]["turn"]["player_move"], {"from": "glasshouse", "to": "platform"})
+        self.assertEqual(requests[-2]["current"]["location"], "platform")
+        self.assertEqual([place["id"] for place in self.engine.directory("glass")["places"] if place["current"]], ["platform"])
+        self.assertEqual(self.engine.store.load("local", "glass").state["position"]["ragdoll"], "glasshouse")
+
+    def test_map_travel_without_models_and_rp_at_an_empty_location(self):
+        save = self.engine.create("glass", "greenhouse_trial")
+        latest = self.engine.move_player("glass", save["version"], "platform")
+        self.assertEqual(latest["history"][-1]["speaker"], "行旅人")
+        self.assertEqual(self.engine.models.usage()["calls"], 0)
+        with self.assertRaises(ValueError):
+            self.engine.move_player("glass", latest["version"], "brass_bell")
+        finished = self.engine.turn("glass", "rp", "alone-outside", latest["version"], text="行旅人坐了一会。")
+        self.assertEqual(len(finished["history"]), len(latest["history"]) + 1)
+        self.assertEqual(finished["history"][-1]["speaker"], "行旅人")
+        self.assertEqual(self.engine.models.usage()["calls"], 1)
 
     def test_atomic_rp_ooc_and_manual_autonomy(self):
         first = self.engine.turn("trial", "rp", "rp-round-1", self.created["version"], text="青栗敲了敲门。")
@@ -231,9 +357,57 @@ class WebTests(TestCase):
         history = self.engine.status("trial")["history"]
         self.assertEqual(turn["event_id"], history[0]["id"])
         self.assertEqual(character["event_id"], history[1]["id"])
+        with patch.object(self.engine.models, "trace", return_value=[]):
+            page = self.engine.history("trial", None)
+        self.assertEqual(page["call_marks"][history[1]["id"]][0]["model_id"], "original-model")
+        self.assertGreater(page["call_marks"][history[1]["id"]][0]["output"], 0)
+        self.assertEqual(self.engine.status("trial-copy")["call_marks"], {})
         self.assertEqual((world["role"], world["model_id"], world["event_id"]), ("world", "Mock", None))
         self.assertEqual(self.engine.trace("trial-copy")["turns"], [])
         self.assertNotIn("fake-trace-key", json.dumps(turn))
+
+    def test_offline_cat_responds_to_touch_and_remembers_its_last_reply_through_other_events(self):
+        world = "glass"
+        save = self.engine.create(world, "greenhouse_trial")
+        line = "行旅人抱起布偶猫，想贴贴。"
+        first = self.engine.turn(world, "rp", "first-pickup", save["version"], text=line)
+        reply = first["history"][-1]
+        self.assertIn("伸来的手", reply["text"])
+        mark, = first["call_marks"][reply["id"]]
+        self.assertEqual(mark["profile"], "mock")
+        self.assertGreater(mark["output"], 0)
+        self.engine.store.apply_batch("local", world, first["version"], [
+            (f"ambient-{i}", event("world", kind="observe", target="glasshouse",
+                                   detail="窗外的光", text="玻璃上有光。")) for i in range(6)
+        ])
+        latest = self.engine.status(world)
+        second = self.engine.turn(world, "rp", "second-pickup", latest["version"], text=line)
+        self.assertIn("被托起", second["history"][-1]["text"])
+        self.assertNotEqual(second["history"][-1]["text"], reply["text"])
+
+    def test_location_links_include_known_pocket_exits_in_existing_saves_and_typed_portals(self):
+        self.engine.create("glass", "greenhouse_trial")
+        locked = self.engine.store.load("local", "glass").locked
+        locked["mod"]["opening"].pop("known_locations")
+        for location in locked["mod"]["locations"]:
+            location.pop("exit_types")
+        self.engine.admin().create("old-glass", locked)
+        for world in ("glass", "old-glass"):
+            places = {entry["id"]: entry for entry in self.engine.directory(world)["places"]}
+            self.assertTrue(places["glasshouse"]["current"])
+            self.assertEqual(places["glasshouse"]["links"], [{"to": "platform", "kind": "pocket"}])
+            self.assertEqual(places["platform"]["links"], [{"to": "glasshouse", "kind": "pocket"}])
+
+        locked = self.engine.store.load("local", "trial").locked
+        mod = locked["mod"]
+        mod["opening"]["known_locations"] = ["bakery"]
+        home = next(place for place in mod["locations"] if place["id"] == "home")
+        home["exit_types"] = {"bakery": "portal"}
+        self.engine.admin().create("portal", locked)
+        places = {entry["id"]: entry for entry in self.engine.directory("portal")["places"]}
+        self.assertEqual(places["home"]["links"], [{"to": "bakery", "kind": "portal"}])
+        self.assertEqual(places["bakery"]["links"], [{"to": "home", "kind": "walk"}])
+        self.assertNotIn("park", places)
 
     def test_proposal_accepts_benign_extra_fields_and_reports_missing_scope(self):
         proposal = {"kind": "observe", "detail": "留意桌边", "text": "林栗看向桌边。", "visibility": "public",
@@ -304,18 +478,78 @@ class WebTests(TestCase):
         text = "青栗在窗边低声打了招呼。"
         waiting = self.engine.enqueue_rp("trial", "queued-story", text, routes=self.created["routes"], current=base)
         self.assertEqual(waiting["pending"][0]["text"], text)
+        self.assertEqual(aware_time(waiting["pending"][0]["message_at"]), base)
         self.assertEqual(waiting["history"], [])
         self.assertEqual(self.engine.models.usage()["calls"], 0)
         self.assertEqual(self.engine.run_pending(base + timedelta(seconds=11)), [])
         second = Garden(Path.cwd(), self.folder, vault=SimulatedVault())
         self.assertEqual(second.status("trial")["pending"], waiting["pending"])
-        self.assertEqual(second.run_pending(base + timedelta(seconds=25)), ["trial"])
+        def wrapped_response(messages):
+            response = mock_story(messages)
+            choice = response["body"]["choices"][0]["message"]
+            choice["content"] = "<thinking>先检查当前场景。</thinking>\n结果如下：\n```json\n" + choice["content"] + "\n```"
+            return response
+
+        second.models.mock.responder = wrapped_response
+        completed = base + timedelta(seconds=39)
+        with patch("garden_web.game.utc", return_value=completed):
+            self.assertEqual(second.run_pending(base + timedelta(seconds=25)), ["trial"])
         played = second.status("trial")
         self.assertEqual(played["history"][0]["text"], text)
+        self.assertEqual([aware_time(row["message_at"]) for row in played["history"]], [base, completed])
         self.assertEqual(played["pending"], [])
         self.assertNotIn("听下文", played["history"][-1]["text"])
         replay = second.store.load("local", "trial")
         self.assertEqual(second.autonomy_schedule(replay)[0], due)
+        archive, _ = pack_save(second.store, "local", "trial")
+        second.admin().restore("timing-copy", archive)
+        self.assertEqual(second.status("timing-copy")["history"], played["history"])
+
+    def test_idle_scene_ends_once_and_commits_the_residents_move(self):
+        world = "trial"
+        start = aware_time(self.created["wall_anchor"])
+        with patch("garden_web.game.utc", return_value=start):
+            self.engine.turn(world, "rp", "front-door", self.created["version"],
+                             text="青栗向林栗挥了挥手。", current=start)
+        replay = self.engine.store.load("local", world)
+        due, actor, _ = self.engine.scene_schedule(replay)
+        self.assertEqual(due, start + timedelta(minutes=10))
+        self.assertEqual(replay.state["position"][actor], "home")
+        self.assertEqual(self.engine.run_due(due - timedelta(seconds=1)), [])
+        self.assertEqual(self.engine.run_due(due), [world])
+        resumed = Garden(Path.cwd(), self.folder, vault=SimulatedVault())
+        replay = resumed.store.load("local", world)
+        self.assertEqual(replay.state["position"][actor], "bakery")
+        self.assertIsNone(resumed.scene_schedule(replay))
+        self.assertEqual(resumed.status(world)["history"][-1]["kind"], "move")
+        self.assertEqual(resumed.models.usage()["api_calls"], 0)
+
+    def test_notes_can_be_anchored_deleted_and_replayed_as_separate_context(self):
+        from garden_engine.context import build_context
+
+        world = "trial"
+        start = aware_time(self.created["wall_anchor"])
+        line = "窗台上积着蓝色的雨水。"
+        history = self.engine.turn(world, "rp", "note-anchor", self.created["version"],
+                                   text="青栗站在门边。", current=start)["history"]
+        anchor = history[0]
+        usage = self.engine.models.usage()["calls"]
+        with_note = self.engine.write_note(world, "anchor-note", line, anchor["id"], current=start + timedelta(minutes=5))
+        note = with_note["notes"][0]
+        self.assertEqual((note["after"], note["clock"]), (anchor["id"], anchor["clock"]))
+        self.assertEqual(with_note["history"], history)
+        self.assertEqual(self.engine.write_note(world, "anchor-note", line, anchor["id"])["notes"], [note])
+        self.assertEqual(self.engine.models.usage()["calls"], usage)
+        replay = self.engine.store.load("local", world)
+        self.assertIn(line, build_context(replay, "open_character", actor="linli")[1]["content"])
+        with self.assertRaises(ValueError):
+            self.engine.remove_note(world, anchor["id"])
+        self.engine.remove_note(world, note["id"])
+        resumed = Garden(Path.cwd(), self.folder, vault=SimulatedVault())
+        self.assertEqual(resumed.status(world)["notes"], [])
+        self.assertEqual(resumed.status(world)["history"], history)
+        replay = resumed.store.load("local", world)
+        self.assertNotIn(line, build_context(replay, "open_character", actor="linli")[1]["content"])
 
     def test_continuous_rp_merges_and_retries_keep_one_pair_of_calls(self):
         world = "trial"
@@ -753,10 +987,10 @@ class GuestHTTPTests(TestCase):
         self.addCleanup(server.stopping.set)
         return server
 
-    def request(self, path, data=None, *, cookie=None, origin=None, server=None, raw=False):
+    def request(self, path, data=None, *, cookie=None, origin=None, server=None, raw=False, token=None):
         server = server or self.server
         port = server.server_address[1]
-        headers = {"Origin": origin or f"http://127.0.0.1:{port}", "X-Garden-Token": server.token}
+        headers = {"Origin": origin or f"http://127.0.0.1:{port}", "X-Garden-Token": token if token is not None else server.token}
         if cookie:
             headers["Cookie"] = cookie
         body = None
@@ -780,6 +1014,183 @@ class GuestHTTPTests(TestCase):
         self.assertIn("HttpOnly", cookie)
         self.assertIn("SameSite=Strict", cookie)
         return cookie.split(";", 1)[0]
+
+    def test_model_form_tests_an_unsaved_custom_model_and_then_the_saved_profile(self):
+        cookie = self.owner_cookie()
+        models = self.garden.models
+        draft = {"provider": "custom", "profile_id": "claude-sonnet", "model_id": "claude-sonnet-4-6",
+                 "endpoint": "https://example.invalid/v1/chat/completions", "key": "synthetic-form-key",
+                 "json_mode": True}
+        response = {"status": 200, "seconds": 0, "body": {"choices": [
+            {"message": {"content": '{"ok":true}'}, "finish_reason": "stop"},
+        ]}}
+        with patch.object(models.adapter, "complete", return_value=response) as complete:
+            self.assertEqual(self.request("/api/check", {"draft": draft, "consent": True})[0], 401)
+            self.assertEqual(self.request("/api/check", {"draft": draft}, cookie=cookie)[0], 400)
+            complete.assert_not_called()
+
+            status, checked, _ = self.request("/api/check", {"draft": draft, "consent": True}, cookie=cookie)
+            self.assertEqual(status, 200, checked)
+            self.assertEqual(checked["model_id"], draft["model_id"])
+            provider, key, body, _ = complete.call_args.args
+            self.assertEqual(provider["base_url"], "https://example.invalid/v1")
+            self.assertEqual(key, draft["key"])
+            self.assertEqual(body["model"], draft["model_id"])
+            self.assertEqual(body["response_format"], {"type": "json_object"})
+            self.assertFalse(models.file.exists())
+            self.assertEqual(models.vault.read(), {})
+
+            status, saved, _ = self.request("/api/models", draft, cookie=cookie)
+            self.assertEqual(status, 200, saved)
+            self.assertTrue(saved["providers"]["custom"]["has_key"])
+            self.assertIn(draft["profile_id"], {item["id"] for item in saved["models"]})
+            self.assertNotIn(draft["key"], json.dumps(saved))
+
+            wrong_address = {**draft, "endpoint": "https://other.invalid/v1", "key": ""}
+            status, rejected, _ = self.request("/api/check", {"draft": wrong_address, "consent": True}, cookie=cookie)
+            self.assertEqual(status, 400, rejected)
+            self.assertIn("新地址", rejected["error"])
+            self.assertEqual(complete.call_count, 1)
+
+            status, checked, _ = self.request("/api/check", {"profile": draft["profile_id"], "consent": True},
+                                              cookie=cookie)
+            self.assertEqual(status, 200, checked)
+            self.assertEqual(checked["model_id"], draft["model_id"])
+            self.assertEqual(checked["usage"]["api_calls"], 2)
+
+    def test_gateway_catalog_and_separate_routes_share_the_saved_address_and_key(self):
+        cookie = self.owner_cookie()
+        models = self.garden.models
+        gateway = {"provider": "custom", "endpoint": "https://example.invalid/v1"}
+        key = "synthetic-gateway-key"
+        sonnet = {**gateway, "profile_id": "sonnet", "model_id": "claude-sonnet-4-6", "key": key}
+        self.assertEqual(self.request("/api/models", sonnet, cookie=cookie)[0], 200)
+
+        reply = {"status": 200, "body": {"data": [{"id": "claude-sonnet-4-6"}, {"id": "other/model"},
+                                                  {"id": "other/model"}, {"id": key}, {}, 3]}}
+        with patch("garden_web.runtime.request_json", return_value=reply) as request:
+            self.assertEqual(self.request("/api/model-catalog", gateway)[0], 401)
+            changed = {**gateway, "endpoint": "https://other.invalid/v1"}
+            self.assertEqual(self.request("/api/model-catalog", changed, cookie=cookie)[0], 400)
+            request.assert_not_called()
+            status, catalog, _ = self.request("/api/model-catalog", gateway, cookie=cookie)
+            self.assertEqual(status, 200, catalog)
+            self.assertEqual(catalog["models"], ["claude-sonnet-4-6", "other/model"])
+            request.assert_called_once_with({"base_url": gateway["endpoint"]}, key, "/models", timeout=12)
+        self.assertNotIn("other/model", {item["model_id"] for item in models.public()["models"]})
+
+        other = {**gateway, "profile_id": "other-model", "model_id": "other/model"}
+        status, saved, _ = self.request("/api/models", other, cookie=cookie)
+        self.assertEqual(status, 200, saved)
+        self.assertTrue({"sonnet", "other-model"} <= {item["id"] for item in saved["models"]})
+        world = "trial"
+        initial = self.garden.status(world)
+        routes = {"character": "sonnet", "world": "other-model"}
+        status, prepared, _ = self.request("/api/routes", {"world": world, "version": initial["version"],
+                                                           "routes": routes}, cookie=cookie)
+        self.assertEqual(status, 200, prepared)
+        self.assertEqual(prepared["routes"], routes)
+        with patch.object(models.adapter, "complete", side_effect=lambda p, k, b, t: mock_story(b["messages"])) as complete:
+            status, played, _ = self.request("/api/turn", {"world": world, "version": prepared["version"],
+                "kind": "rp", "job": "shared-gateway", "text": "青栗向林栗问好。", "consent": True}, cookie=cookie)
+            self.assertEqual(status, 200, played)
+            self.assertEqual([(call.args[0]["base_url"], call.args[1], call.args[2]["model"])
+                              for call in complete.call_args_list],
+                             [(gateway["endpoint"], key, "claude-sonnet-4-6"), (gateway["endpoint"], key, "other/model")])
+
+    def test_windbell_queued_player_action_changes_the_active_story(self):
+        cookie = self.owner_cookie()
+        world = "trial"
+        opened = self.garden.status(world)
+        self.assertIn("招牌", opened["opening"])
+        start = aware_time(opened["wall_anchor"])
+
+        for job, text, seconds in (
+            ("sign-question", "青栗问：「招牌怎么掉下来了？」", 45),
+            ("sign-help", "青栗伸手扶住木招牌。", 90),
+        ):
+            status, queued, _ = self.request("/api/queue-rp", {
+                "world": world, "job": job, "text": text, "routes": opened["routes"],
+            }, cookie=cookie)
+            self.assertEqual(status, 200, queued)
+            self.assertEqual(queued["pending"][0]["text"], text)
+            self.assertEqual(self.garden.run_pending(start + timedelta(seconds=seconds)), [world])
+
+        status, save, _ = self.request("/api/save?world=trial", cookie=cookie)
+        self.assertEqual(status, 200, save)
+        self.assertEqual([record["speaker"] for record in save["history"]], ["青栗", "林栗", "青栗", "林栗", "世界"])
+        self.assertIn("磨断了", save["history"][1]["text"])
+        self.assertIn("明信片", save["history"][3]["text"])
+        self.assertIn("招牌被扶稳", save["history"][4]["text"])
+        self.assertEqual(save["featured"][-1]["id"], save["history"][4]["id"])
+        self.assertFalse(save["pending"])
+
+    def test_rp_failure_can_be_recalled_or_recorded_without_blocking_the_story(self):
+        cookie = self.owner_cookie()
+        world = "trial"
+        opened = self.garden.status(world)
+        start = aware_time(opened["wall_anchor"])
+
+        def broken_world(messages):
+            response = mock_story(messages)
+            if "open_world" in messages[0]["content"]:
+                choice = response["body"]["choices"][0]["message"]
+                if "去吃饭" in messages[1]["content"]:
+                    choice["content"] = '{"decision":"allow"}'
+                else:
+                    choice["content"] = json.dumps({"decision": "allow", "reason": "可继续",
+                        "initiative": {"kind": "observe", "target": "home", "detail": "虚构引用",
+                                       "text": "灯影晃了一下。", "visibility": "public", "refs": ["missing"]}})
+            return response
+
+        self.garden.models.mock.responder = broken_world
+        turns = (("bad-references", "青栗放下明信片。", "提议引用了未获知或未公开的事件"),
+                 ("bad-verdict", "「我要去吃饭了。」", "世界档位 mock 返回格式有误：缺少字段 reason、initiative。本轮未入档。"))
+        for step, (job, line, reason) in enumerate(turns):
+            self.garden.enqueue_rp(world, job, line, routes=opened["routes"], current=start + timedelta(seconds=60 * step))
+            self.garden.run_pending(start + timedelta(seconds=30 + 60 * step))
+        failure = self.garden.status(world)
+        self.assertEqual(failure["version"], opened["version"])
+        self.assertEqual([item["error"] for item in failure["pending"]], [turn[2] for turn in turns])
+        status, recalled, _ = self.request("/api/discard-rp", {"world": world, "job": turns[0][0]}, cookie=cookie)
+        self.assertEqual(status, 200, recalled)
+        self.assertEqual(recalled["recovered_text"], turns[0][1])
+        calls = self.garden.models.usage()["calls"]
+        for _ in range(2):
+            status, saved, _ = self.request("/api/record-failed-rp", {"world": world, "job": turns[1][0]}, cookie=cookie)
+            self.assertEqual(status, 200, saved)
+            self.assertEqual(saved["history"], [])
+            self.assertEqual([note["text"] for note in saved["notes"]], [turns[1][1]])
+            self.assertEqual(saved["pending"], [])
+        self.assertEqual(self.garden.models.usage()["calls"], calls)
+
+        restarted = Garden(Path.cwd(), self.folder, vault=SimulatedVault())
+        trace = {turn["job"]: turn for turn in restarted.trace(world)["turns"]}
+        self.assertEqual(trace[turns[0][0]]["error"], turns[0][2])
+        self.assertFalse(trace[turns[0][0]]["committed"])
+        self.assertTrue(trace[turns[1][0]]["committed"])
+        now = aware_time(saved["wall_anchor"])
+        restarted.enqueue_rp(world, "game-continues", "「我回来了。」", routes=saved["routes"], current=now)
+        self.assertEqual(restarted.run_pending(now + timedelta(seconds=30)), [world])
+        self.assertEqual(len(restarted.status(world)["history"]), 2)
+
+    def test_windbell_residents_continue_and_finish_without_player_input(self):
+        world = "trial"
+        garden = self.garden
+        for _ in range(5):
+            replay = garden.store.load("local", world)
+            due, _ = garden.autonomy_schedule(replay)
+            self.assertEqual(garden.run_due(due), [world])
+            garden = Garden(Path.cwd(), self.folder, vault=SimulatedVault())
+
+        replay = garden.store.load("local", world)
+        story = [rec for rec in replay.events if rec["event"].get("proposal", {}).get("kind") == "thread"]
+        self.assertEqual(len(story), 2)
+        repaired, opened = [rec["event"]["proposal"] for rec in story]
+        self.assertIn("自己换好了挂绳", repaired["text"])
+        self.assertIn("翻牌开门", opened["text"])
+        self.assertEqual(opened["refs"], [story[0]["id"]])
+        self.assertEqual(garden.models.usage()["api_calls"], 0)
 
     def test_local_web_ooc_open_question_returns_a_reply_without_mutating_the_save(self):
         owner = self.owner_cookie()
@@ -815,7 +1226,7 @@ class GuestHTTPTests(TestCase):
                       "directory?world=trial", "trace?world=trial", "export?world=trial", "reactions"):
             with self.subTest(route=route):
                 self.assertEqual(self.request("/api/" + route)[0], 401)
-        for route in ("create", "turn", "queue-rp", "discard-rp", "ooc", "lifecycle", "share",
+        for route in ("create", "turn", "queue-rp", "discard-rp", "record-failed-rp", "write-note", "remove-note", "move-player", "ooc", "lifecycle", "share",
                       "models", "check", "draft", "routes", "restore"):
             with self.subTest(route=route):
                 self.assertEqual(self.request("/api/" + route, {"world": "trial"})[0], 401)
@@ -888,6 +1299,62 @@ class GuestHTTPTests(TestCase):
         for _ in range(5):
             self.assertEqual(self.request("/api/login", {"password": "guessed wrong password"})[0], 401)
         self.assertEqual(self.request("/api/login", {"password": "guessed wrong password"})[0], 429)
+
+    def test_owner_session_survives_restart_and_can_expire_or_log_out(self):
+        cookie = self.owner_cookie()
+        reopened = self.start_server(Garden(Path.cwd(), self.folder, vault=SimulatedVault()))
+        _, value = cookie.split("=", 1)
+        restarted_cookie = f"{reopened.cookie}={value}"
+        self.assertEqual(self.request("/api/models", server=reopened, cookie=restarted_cookie)[0], 200)
+        issued = time()
+        with patch("garden_web.access.time", return_value=issued + SESSION_SECONDS):
+            self.assertEqual(self.request("/api/models", server=reopened, cookie=restarted_cookie)[0], 401)
+        self.assertEqual(self.request("/api/logout", {}, server=reopened, cookie=restarted_cookie)[0], 200)
+        self.assertEqual(self.request("/api/models", cookie=cookie)[0], 401)
+
+    def test_stale_page_token_is_distinguished_from_untrusted_origin_before_dispatch(self):
+        cookie = self.owner_cookie()
+        payload = {"world": "trial", "text": "给点灵感"}
+        invalid, denial, _ = self.request("/api/ooc", payload, cookie=cookie, origin="http://invalid.local", token="old")
+        stale, refresh, _ = self.request("/api/ooc", payload, cookie=cookie, token="old")
+        self.assertEqual((invalid, stale), (403, 403))
+        self.assertNotIn("code", denial)
+        self.assertEqual(refresh["code"], "stale_token")
+        self.assertEqual(self.garden.models.usage()["calls"], 0)
+        _, init, _ = self.request("/api/init", cookie=cookie)
+        self.assertEqual(self.request("/api/ooc", payload, cookie=cookie, token=init["token"])[0], 200)
+        self.assertEqual(self.garden.models.usage()["calls"], 1)
+
+    def test_server_log_correlates_calls_and_validation_without_recording_text(self):
+        cookie = self.owner_cookie()
+        other = self.garden.create("other", "trial")
+        for world, state in (("trial", self.garden.status("trial")), ("other", other)):
+            original = self.garden.models.mock.responder
+            if world == "other":
+                def malformed(messages):
+                    response = original(messages)
+                    response["body"]["choices"][0]["message"]["content"] = "PRIVATE-MODEL-REPLY"
+                    return response
+                self.garden.models.mock.responder = malformed
+            code, _, _ = self.request("/api/turn", {"world": world, "job": "trace-" + world,
+                "kind": "rp", "text": "PRIVATE-PLAYER-TEXT", "version": state["version"]}, cookie=cookie)
+            self.assertEqual(code, 200 if world == "trial" else 400)
+        self.assertEqual(self.request("/api/server-log")[0], 401)
+        self.assertEqual(self.request("/api/server-log?download=1")[0], 401)
+        status, log, _ = self.request("/api/server-log", cookie=cookie)
+        self.assertEqual(status, 200, log)
+        status, exported, _ = self.request("/api/server-log?download=1", cookie=cookie)
+        self.assertEqual(status, 200, exported)
+        self.assertEqual(exported["format"], "garden/server-log-v1")
+        self.assertEqual(exported["entries"], log["entries"])
+        self.assertNotIn("PRIVATE-", json.dumps(log))
+        calls = {row["fields"]["job"]: row for row in log["entries"] if row["category"] == "model"}
+        self.assertEqual(calls["trace-trial"]["fields"]["json"], "object")
+        self.assertEqual(calls["trace-other"]["fields"]["json"], "invalid")
+        self.assertTrue(any(row["action"] == "character_validation" and row["fields"]["world"] == "other"
+                            for row in log["entries"]))
+        self.assertTrue(any(row["result"] == "committed" and row["fields"]["world"] == "trial"
+                            for row in log["entries"]))
 
     def issue_invitation(self, cookie):
         status, invite, _ = self.request("/api/invitation", {"enabled": True}, cookie=cookie)
@@ -980,7 +1447,7 @@ class GuestHTTPTests(TestCase):
     def test_trial_picker_exposes_and_opens_three_valid_starters(self):
         owner = self.owner_cookie()
         state = self.request("/api/init", cookie=owner)[1]
-        self.assertEqual([entry["mod_id"] for entry in state["demos"]], ["window_cat", "windbell", "traveler"])
+        self.assertEqual([entry["mod_id"] for entry in state["demos"]], ["greenhouse_trial", "window_cat", "windbell", "traveler"])
         for mod in state["demos"]:
             with self.subTest(module=mod["mod_id"]):
                 status, world, _ = self.request("/api/create", {"world": mod["mod_id"], "source": mod["mod_id"]}, cookie=owner)

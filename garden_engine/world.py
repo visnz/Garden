@@ -79,6 +79,8 @@ class Replay:
         self.locked = deepcopy(self.locked)
         self.events = []
         self.commands = {}
+        self.records = {}
+        self.deleted_notes = set()
         self.state = starting_state(self.locked)
         self.event_knowledge = {actor: {} for actor in self.locked["actors"]}
 
@@ -105,7 +107,20 @@ class Replay:
                   "clock": self.state["clock"], "event": event}
         self.events.append(record)
         self.commands[command] = record
+        self.records[id_] = record
         return record
+
+    def is_note(self, record):
+        if record["event"]["op"] == "player_note":
+            return True
+        command = record["command"]
+        if record["event"]["op"] != "player_rp" or not command.startswith("turn-") or not command.endswith("-rp"):
+            return False
+        key = command[:-3]
+        timing = self.commands.get(key + "-time")
+        return ("move_to" not in record["event"] and timing is not None and "rp_timing" not in timing["event"]
+                and key + "-character" not in self.commands
+                and key + "-world" not in self.commands)
 
     def record_knowledge(self, actor, proposal, event_id):
         firsthand = {"kind": "firsthand", "event": event_id}
@@ -161,18 +176,45 @@ class Replay:
                 raise ValueError("叙事设置需要 0–100 的整数和有效的 Emoji 开关")
             self.state["narration"] = dict(settings)
         elif op == "wall_anchor":
-            operation(event, {"op", "at", "request_hash"} if "request_hash" in event else {"op", "at"})
+            operation(event, {"op", "at"} | ({"request_hash"} if "request_hash" in event else set())
+                      | ({"rp_timing"} if "rp_timing" in event else set()))
+            if "rp_timing" in event:
+                timing = event["rp_timing"]
+                operation(timing, {"sent_at", "reply_at"})
+                replied = aware_time(timing["reply_at"])
+                if replied < aware_time(event["at"]) or (
+                        timing["sent_at"] is not None and aware_time(timing["sent_at"]) > replied):
+                    raise ValueError("消息时间顺序无效")
             if "request_hash" in event and (type(event["request_hash"]) is not str or len(event["request_hash"]) != 64):
                 raise ValueError("回合标识无效")
             if status == "archived" or aware_time(event["at"]) < aware_time(self.state["wall_anchor"]):
                 raise ValueError("现实时间锚点无效")
             self.state["wall_anchor"] = event["at"]
         elif op == "player_rp":
-            operation(event, {"op", "text"})
+            operation(event, {"op", "text", "move_to"} if "move_to" in event else {"op", "text"})
             text = event["text"]
             if (status != "active" or type(text) is not str or not text.strip() or len(text) > PLAYER_RP_LIMIT
                     or unseen_in_text(text, forbidden_words(self.locked, self.events, "player"))):
                 raise ValueError("玩家 RP 请求无效或涉及未公开信息")
+            if "move_to" in event:
+                self.move_subject("player", event["move_to"])
+        elif op == "player_note":
+            operation(event, {"op", "text", "after"})
+            text, anchor = event["text"], event["after"]
+            if (type(text) is not str or not text.strip() or len(text) > PLAYER_RP_LIMIT
+                    or unseen_in_text(text, forbidden_words(self.locked, self.events, "player"))):
+                raise ValueError("补写需要 1–1000 字可公开的内容。")
+            if anchor not in (None, "opening"):
+                row = self.records.get(anchor) if type(anchor) is str else None
+                if not row or not event_visible(row, "player", public_only=True) or self.is_note(row):
+                    raise ValueError("找不到可补写的历史位置。")
+        elif op == "remove_note":
+            operation(event, {"op", "target"})
+            target = event["target"]
+            row = self.records.get(target) if type(target) is str else None
+            if not row or not self.is_note(row) or target in self.deleted_notes:
+                raise ValueError("找不到可以删除的原话。")
+            self.deleted_notes.add(target)
         else:
             raise ValueError("未知事件类型")
 
@@ -224,12 +266,9 @@ class Replay:
             entities[new_id] = {"id": new_id, "name": detail, "kind": "object", "aliases": [],
                                 "visibility": scope, "neighbors": []}
         elif kind == "move":
-            current = entities.get(self.state["position"][actor], {})
-            if target not in current.get("neighbors", []) or target == self.state["position"][actor]:
-                raise ValueError("移动目标不相邻")
             if not public:
                 raise ValueError("位置更新需要可公开的移动事件")
-            self.state["position"][actor] = target
+            self.move_subject(actor, target)
         elif kind in {"interest", "relationship", "activity"}:
             if kind == "relationship" and (entity["kind"] not in {"npc", "character", "player"} or target == actor):
                 raise ValueError("关系只能描述主体对其他人物的态度")
@@ -244,6 +283,18 @@ class Replay:
             else:
                 self.state["threads"][f"{target}:{scope}"] = {**evidence, "target": target}
 
+
+    def move_subject(self, actor, target):
+        state = self.state
+        if type(target) is not str:
+            raise ValueError("移动目的地无效")
+        position = state["position"][actor]
+        current = state["entities"].get(position, {})
+        destination = state["entities"].get(target, {})
+        if (target == position or target not in current.get("neighbors", [])
+                or destination.get("kind") != "location" or destination.get("visibility") != "public"):
+            raise ValueError("从当前位置无法直接前往该地点")
+        state["position"][actor] = target
 
     def apply_item(self, kind, target, quantity, public, entity):
         if (not public or entity["kind"] != "object" or type(quantity) is not int or not 1 <= quantity <= 999
