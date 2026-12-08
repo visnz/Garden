@@ -10,6 +10,7 @@ from garden_engine.admin import AdminService
 from garden_engine.context import build_context
 from garden_engine.definitions import definition
 from garden_engine.prompts import BOOK, build_messages, documentation
+from garden_engine.references import resolve_references
 from garden_engine.store import NotFound, WorldStore
 from garden_engine.world import Replay, resolve_entity
 from garden_eval.__main__ import new_metadata
@@ -34,6 +35,15 @@ def event(actor=ACTOR, **kwargs):
 
 
 class PromptTests(TestCase):
+    def test_reference_can_distinguish_two_items_with_the_same_name(self):
+        cakes = {id_: {"id": id_, "name": "蛋糕", "kind": "object", "aliases": []}
+                 for id_ in ("birthday_cake", "tea_cake")}
+        with self.assertRaisesRegex(ValueError, "无法唯一"):
+            resolve_references("拿 @蛋糕。", cakes)
+        text, refs = resolve_references("拿 @[蛋糕|tea_cake]。", cakes)
+        self.assertEqual(text, "拿 蛋糕。")
+        self.assertEqual([entry["id"] for entry in refs], ["tea_cake"])
+
     def test_layers_and_backend_style_isolation(self):
         for task in BOOK["contracts"]:
             with self.subTest(task=task):
@@ -45,6 +55,11 @@ class PromptTests(TestCase):
                 self.assertEqual("自定义文学文风" in system["content"], task in {
                     "screen_rp", "fixed_character", "open_character",
                 })
+                default_system, _ = build_messages(task)
+                self.assertEqual(BOOK["style_atmosphere"] in default_system["content"], task in {
+                    "fixed_character", "open_character", "open_world",
+                })
+                self.assertEqual(BOOK["style_atmosphere"] in system["content"], task == "open_world")
 
     def test_persona_anchor_returns_after_events_and_uses_nonhuman_contract(self):
         replay = Replay(fixture_definition())

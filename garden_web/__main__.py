@@ -33,9 +33,11 @@ LOG_READS = {"init", "history", "export", "draft", "models"}
 LOG_POLLING = {"save", "trace", "directory", "reactions", "guest"}
 LOG_WRITES = {"login", "logout", "reaction", "join", "shutdown", "share", "invitation", "models", "model-catalog",
               "check", "draft", "personas", "display", "create", "ooc", "queue-rp", "discard-rp", "record-failed-rp",
-              "write-note", "remove-note", "move-player", "turn", "lifecycle", "narration", "routes", "restore"}
+              "write-note", "remove-note", "move-player", "turn", "lifecycle", "narration", "routes", "background", "restore",
+              "image-settings", "illustration", "npc-card"}
 LOG_WORLD_WRITES = {"create", "share", "ooc", "queue-rp", "discard-rp", "record-failed-rp", "write-note",
-                    "remove-note", "move-player", "turn", "lifecycle", "narration", "routes", "restore"}
+                    "remove-note", "move-player", "turn", "lifecycle", "narration", "routes", "background", "restore", "illustration",
+                    "npc-card"}
 
 
 class StalePageToken(PermissionError):
@@ -353,6 +355,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reaction_stream()
         if path == "/api/models":
             return garden.models.public()
+        if path == "/api/image-settings":
+            return garden.illustrations.settings()
         if path == "/api/draft":
             return garden.draft_view(query.get("kind"))
         world = query.get("world")
@@ -362,6 +366,12 @@ class Handler(BaseHTTPRequestHandler):
             return garden.history(world, query.get("before"))
         if path == "/api/directory":
             return garden.directory(world, query.get("entry"))
+        if path == "/api/illustration":
+            target = garden.illustration_entry(world, query.get("entry"))
+            if not target.is_file():
+                raise NotFound("尚未生成插画")
+            self.send(200, target.read_bytes(), "image/webp")
+            return None
         if path == "/api/trace":
             return garden.trace(world)
         if path == "/api/export":
@@ -435,6 +445,8 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("请选择生成或撤销邀请")
         if path == "/api/models":
             return garden.models.save(obj)
+        if path == "/api/image-settings":
+            return garden.illustrations.configure(obj)
         if path == "/api/model-catalog":
             return {"models": garden.models.catalog(obj)}
         if path == "/api/check":
@@ -448,13 +460,19 @@ class Handler(BaseHTTPRequestHandler):
             return garden.set_display_timezone(obj.get("timezone"))
         world = obj.get("world")
         validate_scope(OWNER, world)
+        if path == "/api/illustration":
+            entry = obj.get("entry")
+            garden.illustration_entry(world, entry)
+            return garden.illustrations.generate(world, entry, obj.get("prompt"), consent=obj.get("consent") is True)
         if path == "/api/create":
             return garden.create(world, obj.get("source"), obj.get("persona"), obj.get("adaptation"))
         if path == "/api/ooc":
-            return garden.ooc(world, obj.get("text"), consent=obj.get("consent") is True)
+            return garden.ooc(world, obj.get("text"), consent=obj.get("consent") is True, reply_to=obj.get("reply_to"))
+        if path == "/api/npc-card":
+            return garden.decide_npc(world, obj.get("candidate"), obj.get("approved"))
         if path == "/api/queue-rp":
             return garden.enqueue_rp(world, obj.get("job"), obj.get("text"),
-                                     consent=obj.get("consent") is True, routes=obj.get("routes"))
+                                     consent=obj.get("consent") is True, routes=obj.get("routes"), separate=obj.get("separate") is True)
         if path == "/api/discard-rp":
             return garden.discard_rp(world, obj.get("job"))
         if path == "/api/record-failed-rp":
@@ -475,6 +493,8 @@ class Handler(BaseHTTPRequestHandler):
             return garden.lifecycle(world, obj.get("status"), obj.get("version"))
         if path == "/api/narration":
             return garden.set_narration(world, obj.get("version"), obj.get("settings"))
+        if path == "/api/background":
+            return garden.set_background(world, obj.get("settings"))
         if path == "/api/routes":
             garden.admin().assign_routes(world, "settings-" + uuid4().hex, obj.get("version"), obj.get("routes"))
             return garden.status(world)

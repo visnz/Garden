@@ -7,7 +7,7 @@ name = "garden-eval"
 version = "0.3.0"
 description = "Garden 模型评测、设计模板检查及确定性存档引擎"
 requires-python = ">=3.11"
-dependencies = ["PyYAML==6.0.3"]
+dependencies = ["PyYAML==6.0.3", "Pillow==12.2.0"]
 
 [project.scripts]
 garden-eval = "garden_eval.__main__:main"

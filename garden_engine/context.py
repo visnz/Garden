@@ -22,7 +22,7 @@ def event_view(rec):
         if "move_to" in payload:
             record["target"] = payload["move_to"]
     else:
-        record.update(actor=payload["actor"], **select(payload["proposal"], ("kind", "target", "detail", "text")))
+        record.update(actor=payload["actor"], **select(payload["proposal"], ("kind", "target", "detail", "text", "recipient", "quantity")))
     return record
 
 
@@ -164,8 +164,23 @@ def build_context(replay, task, *, actor=None, scene_input=None, character_propo
     }
     if card:
         current["narration"] = state["narration"]
+        if viewer in state["resident_items"]:
+            current["held_items"] = state["resident_items"][viewer]
     if viewer == "world":
         current["character_proposal"] = character_proposal
+        suggestions = list(state["npc_suggestions"].values())[-8:]
+        if suggestions:
+            current["npc_suggestions"] = [{"name": item["name"], "dismissed": item["dismissed"]} for item in suggestions]
+        residents = state["resident_cards"]
+        if residents:
+            site = state["position"]["player"]
+            query = stable_name(scene_input[1]) if scene_input and scene_input[0] == "rp" else ""
+            named = {id_ for id_ in residents if stable_name(state["entities"][id_]["name"]) in query}
+            relevant = [id_ for id_ in reversed(residents)
+                        if id_ in named or (site is not None and state["position"][id_] == site)]
+            current["resident_cards"] = [{"id": id_, "name": state["entities"][id_]["name"],
+                                          "location": state["position"][id_], "description": residents[id_]["description"][:180]}
+                                         for id_ in sorted(relevant, key=lambda id_: id_ not in named)[:4]]
         if scene_input and scene_input[0] == "rp":
             site = state["position"]["player"]
             current["player_items"] = {

@@ -123,10 +123,11 @@ def starting_state(locked):
     if any(loc is not None and loc not in locations for loc in position.values()):
         raise ValueError("角色开场位置需要已公开的地点 ID")
     items = {item["id"]: item for item in mod.get("items", [])}
-    return {"entities": entities, "position": position, "interests": {}, "relationships": {}, "activities": {},
+    return {"entities": entities, "position": position, "resident_cards": {}, "npc_suggestions": {},
+            "interests": {}, "relationships": {}, "activities": {},
             "item_stock": {id_: deepcopy(item["pickup"]) for id_, item in items.items() if "pickup" in item},
             "consumables": {id_: True for id_, item in items.items() if item.get("consumable")},
-            "inventory": {},
+            "inventory": {}, "resident_items": {},
             "threads": {}, "routes": {}, "incidents": {}, "clock": locked["start"], "wall_anchor": locked["start"],
             "narration": {key: mod.get("narration", {}).get(key, default)
                           for key, default in {"length": 50, "playfulness": 50, "emoji": False}.items()},

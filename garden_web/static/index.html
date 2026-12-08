@@ -13,6 +13,7 @@
     <a class="wordmark" href="/" aria-label="Garden 箱庭首页"><span class="mark" aria-hidden="true"></span>Garden <span class="wordmark-cn">箱庭</span></a>
     <nav id="owner-nav" aria-label="主导航" hidden>
       <button id="play-tab" class="nav active" aria-controls="play">游玩</button>
+      <button id="image-tab" class="nav" aria-controls="image">生图</button>
       <button id="admin-tab" class="nav" aria-controls="admin">全局管理</button>
     </nav>
     <button id="session-action" class="quiet session-action" hidden>主人登录</button>
@@ -47,8 +48,8 @@
   </dialog>
   <dialog id="demo-dialog" aria-labelledby="demo-title">
     <h2 id="demo-title">选择试玩世界</h2>
-    <label>试玩世界<select id="entry-module"></select></label>
-    <p id="entry-description" class="muted"></p>
+    <div class="info-label"><label for="entry-module">试玩世界</label><button id="demo-info" class="info-button" type="button" aria-label="试玩世界介绍">i</button></div>
+    <select id="entry-module"></select>
     <label>玩家自设<select id="entry-persona"></select></label>
     <details id="persona-editor"><summary>创建自设卡</summary>
       <label>名字<input id="persona-name" maxlength="60"></label>
@@ -78,16 +79,40 @@
       </div>
     </form>
   </dialog>
+  <dialog id="play-guide-dialog" aria-labelledby="play-guide-title">
+    <h2 id="play-guide-title">操作指南</h2>
+    <dl class="play-guide">
+      <dt>聊天和行动</dt><dd>直接写角色做了什么或说了什么。用 <code>((问题))</code> 向旁白提问。</dd>
+      <dt>拾取、使用、赠送</dt><dd>例如「行旅人拿起黄铜铃」或「行旅人把草莓蛋糕递给女儿」。拾取要在现场，使用和赠送要先放在背包里。</dd>
+      <dt>精确引用</dt><dd>输入 <code>@</code> 并挑选词条。物品详情也能插入引用。同一叠物品用数量区分。</dd>
+      <dt>连续补充</dt><dd>回复入档前可以继续发补充。同一件事合成一轮，另说一件事可点「另开一轮」。Enter 发送，Shift+Enter 换行。</dd>
+    </dl>
+    <form method="dialog"><button class="quiet">关闭</button></form>
+  </dialog>
   <dialog id="save-settings-dialog" aria-labelledby="save-settings-title">
     <div class="trace-head">
       <div><h2 id="save-settings-title">存档设置</h2><p id="settings-world" class="muted"></p></div>
       <form method="dialog"><button class="quiet">关闭</button></form>
     </div>
     <section class="save-settings-section">
-      <h3>模型</h3>
+      <h3>互动模型</h3>
       <form id="routing">
-        <div class="fields"><label>角色<select id="route-character"></select></label><label>世界<select id="route-world"></select></label></div>
-        <button class="primary">保存路由</button>
+        <div class="fields"><label>角色<select id="route-character" name="character"></select></label><label>世界<select id="route-world" name="world"></select></label></div>
+      </form>
+    </section>
+    <section class="save-settings-section">
+      <h3>后台推进</h3>
+      <form id="background-form">
+        <div class="info-label background-permission">
+          <label class="check"><input id="background-enabled" name="enabled" type="checkbox">允许后台付费调用</label>
+          <button class="info-button" type="button" aria-label="后台调用说明" data-info="只要 Garden 服务和存档都在运行，关掉网页也会按所选档位调用并可能产生费用。关闭此开关时使用 Mock。达到过去 24 小时的次数上限后，真实档位会等额度恢复。">i</button>
+        </div>
+        <div class="fields">
+          <label>后台角色<select id="background-character" name="character"></select></label>
+          <label>后台世界<select id="background-world" name="world"></select></label>
+          <label>每 24 小时最多调用<input id="background-limit" name="daily_limit" type="number" min="1" max="24" step="1" required></label>
+        </div>
+        <span id="background-usage" class="muted" aria-live="polite"></span>
       </form>
     </section>
     <section class="save-settings-section">
@@ -96,22 +121,21 @@
         <div class="fields narration-fields">
           <label>
             <span class="narration-label">接梗与电波感 <output id="playfulness-label"></output></span>
-            <input id="narration-playfulness" type="range" min="0" max="100" step="5" value="50">
+            <input id="narration-playfulness" name="playfulness" type="range" min="0" max="100" step="5" value="50">
           </label>
           <label>
             <span class="narration-label">回复篇幅 <output id="length-label"></output></span>
-            <input id="narration-length" type="range" min="0" max="100" step="5" value="50">
+            <input id="narration-length" name="length" type="range" min="0" max="100" step="5" value="50">
           </label>
         </div>
-        <label class="check"><input type="checkbox" id="narration-emoji">允许角色使用 Emoji</label>
-        <button class="primary">保存叙事设置</button>
+        <label class="check"><input type="checkbox" id="narration-emoji" name="emoji">允许角色使用 Emoji</label>
       </form>
     </section>
-    <p id="save-settings-feedback" role="status" hidden></p>
+    <p id="save-settings-feedback" class="pending-error" role="status" hidden></p>
   </dialog>
   <dialog id="bubble-dialog" aria-labelledby="bubble-title">
     <h2 id="bubble-title">气泡颜色</h2>
-    <form id="bubble-form">
+    <form method="dialog">
       <div id="bubble-preview" class="bubble-preview" aria-label="气泡预览">
         <strong id="bubble-person"></strong>
         <p>气泡预览</p>
@@ -119,9 +143,8 @@
       <div id="bubble-swatches" class="bubble-swatches" role="group" aria-label="预设气泡颜色"></div>
       <label class="bubble-picker">自选颜色 <input id="bubble-color" type="color" value="#eaf5ff"></label>
       <div class="row">
-        <button class="primary" type="submit">保存</button>
         <button id="bubble-default" class="quiet" type="button">恢复默认</button>
-        <button id="bubble-cancel" class="quiet" type="button">取消</button>
+        <button class="quiet" type="submit">关闭</button>
       </div>
     </form>
   </dialog>
@@ -177,6 +200,7 @@
               <div class="story-options">
                 <button id="relative-time" class="quiet" type="button" aria-pressed="false">相对时间</button>
                 <button id="collection-toggle" class="secondary" aria-controls="collection" aria-expanded="false">查阅资料</button>
+                <button id="npc-review" class="quiet" type="button" aria-controls="directory" hidden>建卡建议</button>
                 <button id="debug-toggle" class="quiet" type="button" aria-controls="story-debug" aria-expanded="false">回合调试</button>
               </div>
             </nav>
@@ -213,7 +237,7 @@
                 <details id="server-log-inspect" class="server-log-inspect">
                   <summary>查看最近记录</summary>
                   <div class="server-log-tools">
-                    <span class="muted">全部存档 · 最近 120 条</span>
+                    <button class="info-button" type="button" aria-label="诊断记录范围" data-info="这里显示全部存档最近 120 条诊断记录。">i</button>
                     <button id="refresh-server-log" class="quiet" type="button">刷新</button>
                   </div>
                   <ol id="server-log-entries" class="server-log-entries"></ol>
@@ -230,13 +254,24 @@
               </div>
             </aside>
             <form id="composer" class="composer">
+              <div class="action-inspiration">
+                <button id="action-inspiration-toggle" class="quiet" type="button" aria-expanded="false" aria-controls="action-inspiration">行动灵感</button>
+                <div id="action-inspiration" class="action-inspiration-panel" hidden>
+                  <p id="action-inspiration-target" class="muted" hidden></p>
+                  <button id="action-inspiration-generate" class="secondary" type="button">生成灵感</button>
+                  <p id="action-inspiration-text" role="status"></p>
+                  <p id="action-inspiration-note" class="muted" hidden></p>
+                </div>
+              </div>
               <label class="sr-only" for="message">写下行动或提问</label>
-              <textarea id="message" rows="2" enterkeyhint="send" maxlength="1000" aria-describedby="channel-hint" placeholder="写下角色的行动，或用（（双层括号））问旁白"></textarea>
+              <div id="rp-mentions" class="rp-mentions" aria-label="可引用词条" hidden></div>
+              <textarea id="message" rows="2" enterkeyhint="send" maxlength="1000" aria-describedby="channel-hint" placeholder="写下行动或提问…"></textarea>
               <div class="compose-actions">
-                <div><span id="channel-hint" class="muted">第三人称 RP · ((问题)) 或（（问题））问旁白</span>
-                <span class="key-hint">Enter 发送 · Shift+Enter 换行</span></div>
+                <div class="info-label"><button id="play-guide" class="quiet" type="button" aria-haspopup="dialog">指南</button>
+                <span id="channel-hint" class="muted" role="status" hidden></span></div>
                 <div class="compose-buttons">
                   <button class="quiet" id="write-note" type="button">只记原话</button>
+                  <button class="quiet" id="send-new-topic" type="submit" hidden>另开一轮</button>
                   <button class="primary" id="send" type="submit">发送</button>
                 </div>
               </div>
@@ -270,8 +305,11 @@
           <h2>模型接入</h2>
           <form id="model-form">
             <div class="fields">
-              <label>供应商<select id="provider"><option value="deepseek">DeepSeek</option><option value="bailian">阿里云百炼</option><option value="custom">自定义 OpenAI-compatible</option></select></label>
-              <label>档位名称<input id="profile-id" required maxlength="60" pattern="[a-z][a-z0-9_\-]*" title="以小写字母开头，可用小写字母、数字、短横线和下划线" placeholder="例如 claude-sonnet"></label>
+              <label>API 接入<select id="provider"></select></label>
+              <label>接入名称<input id="provider-label" maxlength="60" placeholder="例如 DeepSeek 官方或我的中转网关"></label>
+              <label>模型档位<select id="provider-profile"></select></label>
+              <div class="field"><div class="info-label"><label for="profile-id">档位名称</label><button class="info-button" type="button" aria-label="档位名称格式" data-info="以小写字母开头，可用小写字母、数字、短横线和下划线。">i</button></div>
+                <input id="profile-id" required maxlength="60" pattern="[a-z][a-z0-9_\-]*" placeholder="例如 claude-sonnet"></div>
               <label class="wide">Base URL<input id="endpoint" required type="url" maxlength="400" placeholder="例如 https://api.example.com/v1"></label>
               <label>模型 ID<input id="model-id" required maxlength="150"></label>
               <label>API Key<input id="key" type="password" autocomplete="new-password" maxlength="600" placeholder="填写或更新本机密钥"></label>
@@ -285,19 +323,17 @@
         <section class="panel">
           <h2>调用记录</h2>
           <div id="usage" class="usage"></div>
-          <label class="check"><input id="confirm-model-calls" type="checkbox">调用真实模型前弹窗确认</label>
-          <p class="muted">价格与预算暂缓。真实模型目前由手动操作触发。</p>
+          <label class="check"><input id="confirm-model-calls" type="checkbox">手动调用真实模型前弹窗确认</label>
         </section>
         <section class="panel">
           <h2>时间显示</h2>
-          <form id="display-form" class="row">
+          <div class="row">
             <label>全局显示时区<select id="display-timezone">
               <option value="Asia/Shanghai">UTC+8 · 中国标准时间（默认）</option>
               <option value="America/Chicago">美国中部时间 · 自动处理夏令时</option>
               <option value="UTC">UTC</option>
             </select></label>
-            <button class="primary">保存时区</button>
-          </form>
+          </div>
         </section>
         <section class="panel" id="draft-panel">
           <h2>模组与角色草稿</h2>
@@ -305,8 +341,7 @@
             <label>编辑对象<select id="draft-kind"><option value="mod">世界模组</option><option value="character">角色卡</option><option value="player">玩家卡</option></select></label>
           </div>
           <fieldset id="draft-public-profile" class="public-profile-form" hidden>
-            <legend>开场公开资料</legend>
-            <p class="muted">新存档开场可在角色词条查看。每项都可留白。</p>
+            <legend>开场公开资料 <button class="info-button" type="button" aria-label="开场公开资料说明" data-info="新存档开场可在角色词条查看。每项都可留白。">i</button></legend>
             <div class="fields">
               <label>公开身份<input id="draft-public-identity" maxlength="60"></label>
               <label>公开性别<input id="draft-public-gender" maxlength="30"></label>
@@ -315,6 +350,38 @@
           </fieldset>
           <label>YAML 内容<textarea id="draft-text" class="editor" rows="15" spellcheck="false"></textarea></label>
           <div class="row"><button id="draft-save" class="primary">保存草稿</button><button id="draft-open" class="secondary">从草稿开档</button></div>
+        </section>
+      </section>
+      <section id="image" hidden>
+        <header class="admin-head"><h1>生图</h1></header>
+        <section class="panel">
+          <h2>生图接入</h2>
+          <form id="image-settings-form">
+            <div class="fields">
+              <label>API 接入<select id="image-provider" required></select></label>
+              <label>生图模型 ID<input id="image-model" required maxlength="150"></label>
+              <div class="wide row model-catalog-row"><button id="image-load-catalog" type="button" class="secondary">查询网关模型</button><label id="image-catalog-field" hidden>网关模型<select id="image-catalog"></select></label></div>
+              <div class="field">
+                <div class="info-label"><label for="image-size">生成尺寸</label><button class="info-button" type="button" aria-label="生成尺寸说明" data-info="填写网关支持的宽x高，留空使用网关默认值。物品和地点卡会显示 600×300 预览，费用按网关实际生成的图计。">i</button></div>
+                <input id="image-size" maxlength="9" pattern="[1-9][0-9]{1,3}x[1-9][0-9]{1,3}" placeholder="例如 1200x600">
+              </div>
+            </div>
+            <div class="info-label"><label class="check"><input id="image-base64" type="checkbox" checked>请求 Base64 响应</label><button class="info-button" type="button" aria-label="生图接口说明" data-info="此页使用网关的 /images/generations 接口。若模型默认返回 Base64 且拒绝 response_format 参数，取消此选项。">i</button></div>
+            <button class="primary">保存生图接入</button>
+          </form>
+        </section>
+        <section class="panel">
+          <h2>物品与场景插画</h2>
+          <form id="illustration-form">
+            <div class="fields">
+              <label>存档<select id="image-world" required></select></label>
+              <label>物品或地点<select id="image-entry" required></select></label>
+              <label class="wide">画面描述<textarea id="image-prompt" rows="3" maxlength="1800" required></textarea></label>
+            </div>
+            <button id="image-generate" class="primary" disabled>生成插画</button>
+            <p id="image-output-size" class="muted" role="status" hidden></p>
+            <img id="image-preview" class="illustration-preview" width="600" height="300" alt="" hidden>
+          </form>
         </section>
       </section>
     </main>

@@ -7,7 +7,7 @@ import os
 import sqlite3
 from contextlib import closing
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import RLock
 from urllib.parse import urlsplit
@@ -40,7 +40,7 @@ def model_id_for(provider, endpoint, model_id):
 
 
 def provider_input(provider_id, obj):
-    if provider_id not in ("deepseek", "bailian", "custom"):
+    if type(provider_id) is not str or len(provider_id) > 60 or provider_id == "mock" or not PROFILE_ID.fullmatch(provider_id):
         raise ValueError("供应商 ID 无效")
     endpoint = obj.get("endpoint")
     if type(endpoint) is not str or not 1 <= len(endpoint) <= 400:
@@ -176,9 +176,14 @@ class Models:
             )""")
             columns = {row[1] for row in db.execute("PRAGMA table_info(usage)")}
             for column, sql_type in (("provider", "TEXT"), ("model_id", "TEXT"), ("http_status", "INTEGER"),
-                                     ("diagnostic", "TEXT")):
+                                     ("diagnostic", "TEXT"), ("background_world", "TEXT")):
                 if column not in columns:
                     db.execute(f"ALTER TABLE usage ADD COLUMN {column} {sql_type}")
+            db.execute("CREATE INDEX IF NOT EXISTS usage_background ON usage(background_world, stamp)")
+            db.execute("""CREATE TABLE IF NOT EXISTS background_routes (
+                world TEXT NOT NULL, lineage TEXT NOT NULL, enabled INTEGER NOT NULL, character TEXT NOT NULL,
+                world_profile TEXT NOT NULL, daily_limit INTEGER NOT NULL, PRIMARY KEY (world, lineage)
+            )""")
 
     def public(self):
         with self.lock:
@@ -189,7 +194,8 @@ class Models:
                     has_key = bool(self.vault.bound_key(id_, endpoint))
                 except (ValueError, OSError):
                     has_key = False
-                providers[id_] = {"endpoint": endpoint, "region": value["region"], "has_key": has_key}
+                providers[id_] = {"endpoint": endpoint, "region": value["region"], "has_key": has_key,
+                                  "label": value.get("label")}
             return {"providers": providers,
                     "models": [{"id": key, "provider": model["provider"], "model_id": model["model_id"],
                                 "json_mode": "json_object" in model["capabilities"]}
@@ -224,8 +230,14 @@ class Models:
         old = config["providers"].get(provider_id, {})
         if old and old["base_url"] != endpoint and provider_id in self.vault.read() and not api_key:
             raise ValueError("接入地址已变化，请提供与新地址对应的 API Key")
-        config["providers"][provider_id] = {**({"region": "自定义", "api_key_env": "GARDEN_WEB_CUSTOM"} if not old else old),
+        config["providers"][provider_id] = {**({"region": "自定义",
+            "api_key_env": "GARDEN_WEB_" + provider_id.upper().replace("-", "_")} if not old else old),
                                              "base_url": endpoint}
+        label = obj.get("provider_label")
+        if label is not None:
+            if type(label) is not str:
+                raise ValueError("请填写有效的接入名称")
+            config["providers"][provider_id]["label"] = label.strip()
         matching = original and original["model_id"] == model_id and old.get("base_url") == endpoint
         if matching:
             model = {**original}
@@ -263,6 +275,46 @@ class Models:
 
     def choose(self, replay, task):
         return replay.state["routes"].get(task, "mock")
+
+    @staticmethod
+    def read_background(db, world, lineage):
+        row = db.execute("""SELECT enabled,character,world_profile,daily_limit FROM background_routes
+                            WHERE world=? AND lineage=?""", (world, lineage)).fetchone()
+        if row is None:
+            return {"enabled": False, "character": "mock", "world": "mock", "daily_limit": 6}
+        return {"enabled": bool(row[0]), "character": row[1], "world": row[2], "daily_limit": row[3]}
+
+    @staticmethod
+    def background_used(db, world, now):
+        return db.execute("""SELECT COUNT(*) FROM usage WHERE background_world=? AND stamp>=?""",
+                          (world, (now - timedelta(hours=24)).isoformat())).fetchone()[0]
+
+    def background(self, world, lineage):
+        with closing(sqlite3.connect(self.db)) as db:
+            policy = self.read_background(db, world, lineage)
+            return {**policy, "used": self.background_used(db, world, utc())}
+
+    def set_background(self, world, lineage, settings):
+        if type(settings) is not dict or not settings or settings.keys() - {"enabled", "character", "world", "daily_limit"}:
+            raise ValueError("后台档位设置不完整")
+        with self.lock, closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            updated = {**self.read_background(db, world, lineage), **settings}
+            enabled, character, world_profile, limit = (updated[k] for k in ("enabled", "character", "world", "daily_limit"))
+            if type(enabled) is not bool or type(limit) is not int or not 1 <= limit <= 24:
+                raise ValueError("请选择后台开关和 1–24 次的 24 小时调用上限")
+            if any(type(profile) is not str for profile in (character, world_profile)):
+                raise ValueError("后台模型档位无效")
+            if enabled and character == world_profile == "mock":
+                raise ValueError("开启真实后台调用时，请至少选择一个真实模型档位")
+            for profile in {character, world_profile} - {"mock"}:
+                if profile not in self.config["models"]:
+                    raise ValueError("找不到指定后台模型档位")
+                if enabled:
+                    self.connection(self.config, profile)
+            db.execute("INSERT OR REPLACE INTO background_routes VALUES (?,?,?,?,?,?)",
+                       (world, lineage, enabled, character, world_profile, limit))
+            return updated
 
     def existing_attempt(self, job):
         with closing(sqlite3.connect(self.db)) as db:
@@ -317,7 +369,7 @@ class Models:
         return provider, model, self.connection_key(model["provider"], provider["base_url"], key)
 
     def call(self, profile, conversation, job, *, consent=False, automated=False, output=512, structured=True,
-             connection=None):
+             connection=None, background=None, accept_complete_json_at_limit=False):
         prompt_bytes = len(encode(conversation).encode("utf-8"))
         with self.lock:
             is_mock = profile == "mock"
@@ -325,8 +377,8 @@ class Models:
                 provider, model, key = {}, {}, ""
                 body = {"messages": conversation}
             else:
-                if automated or not consent:
-                    raise ValueError("真实模型目前只支持已确认的手动调用")
+                if (automated and background is None) or (not automated and not consent):
+                    raise ValueError("真实模型需要手动确认或已启用的存档后台授权")
                 provider, model, key = connection or self.connection(self.config, profile)
                 if prompt_bytes > input_budget(model, output):
                     raise ValueError("本轮上下文超过模型限额")
@@ -339,9 +391,19 @@ class Models:
                 db.execute("BEGIN IMMEDIATE")
                 if db.execute("SELECT 1 FROM usage WHERE job=?", (job,)).fetchone():
                     raise ValueError("已有此请求记录，请先查看历史")
-                db.execute("INSERT INTO usage(stamp,job,model,reserved,provider,model_id,diagnostic) VALUES (?,?,?,?,?,?,?)",
+                background_world = None
+                if automated and not is_mock:
+                    world, lineage, role = background
+                    policy = self.read_background(db, world, lineage)
+                    if not policy["enabled"] or policy[role] != profile:
+                        raise ValueError("此档位未获后台调用授权")
+                    if self.background_used(db, world, datetime.fromisoformat(stamp)) >= policy["daily_limit"]:
+                        raise ValueError("此存档已达到 24 小时后台调用上限")
+                    background_world = world
+                db.execute("""INSERT INTO usage(stamp,job,model,reserved,provider,model_id,diagnostic,background_world)
+                              VALUES (?,?,?,?,?,?,?,?)""",
                            (stamp, job, profile, "0", "mock" if is_mock else model["provider"],
-                            "Mock" if is_mock else model["model_id"], encode(diagnostic)))
+                            "Mock" if is_mock else model["model_id"], encode(diagnostic), background_world))
         try:
             transport = self.mock if is_mock else self.adapter
             raw = transport.complete(provider, key, body, model.get("timeout_seconds", 30))
@@ -351,8 +413,10 @@ class Models:
             result = unpack(raw)
         usage = result["usage"]
         status = result["status"]
-        error = result.get("error") or status is None or not 200 <= status < 300
         diagnostic.update(response_metadata(result, structured))
+        complete_at_limit = (accept_complete_json_at_limit and result.get("finish_reason") == "length"
+                             and diagnostic.get("json") == "object")
+        error = status is None or not 200 <= status < 300 or (result.get("error") and not complete_at_limit)
         with closing(sqlite3.connect(self.db)) as db, db:
             db.execute("""UPDATE usage SET amount=?,outcome=?,input=?,output=?,cache=?,reasoning=?,seconds=?,http_status=?,diagnostic=?
                           WHERE job=?""",

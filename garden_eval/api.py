@@ -57,7 +57,7 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def request_json(provider, key, path, timeout=20, body=None):
+def request_json(provider, key, path, timeout=20, body=None, *, max_response_bytes=2_000_000):
     from .profiles import check_endpoint
 
     base = provider["base_url"].rstrip("/")
@@ -72,10 +72,10 @@ def request_json(provider, key, path, timeout=20, body=None):
     try:
         handlers = [NoRedirect(), ProxyHandler({})] if local else [NoRedirect()]
         with build_opener(*handlers).open(request, timeout=timeout) as response:
-            raw = response.read(2_000_001)
+            raw = response.read(max_response_bytes + 1)
             status = response.status
-        if len(raw) > 2_000_000:
-            return {"status": status, "error": "响应超过 2 MB", "seconds": time.monotonic() - start}
+        if len(raw) > max_response_bytes:
+            return {"status": status, "error": f"响应超过 {max_response_bytes // 1_000_000} MB", "seconds": time.monotonic() - start}
         payload = json.loads(raw)
         result = {"status": status, "body": payload}
     except HTTPError as exc:

@@ -61,7 +61,7 @@ def validate_profiles(config, *, require_prices=True):
     if not isinstance(providers, dict) or not isinstance(models, dict) or not providers or not models:
         raise ValueError("至少配置一个供应商和模型")
     for name, profile in providers.items():
-        keys = {"base_url", "region", "api_key_env", "models_path", "options", "output_limit_field"}
+        keys = {"base_url", "region", "api_key_env", "models_path", "options", "output_limit_field", "label"}
         if not PROFILE_ID.fullmatch(name) or not isinstance(profile, dict) or profile.keys() - keys:
             raise ValueError("供应商 ID 或配置字段不符合契约")
         if any(not isinstance(profile.get(k), str) or not profile[k] for k in ("base_url", "region", "api_key_env")):
@@ -69,6 +69,10 @@ def validate_profiles(config, *, require_prices=True):
         check_endpoint(profile["base_url"])
         if not ENV_NAME.fullmatch(profile["api_key_env"]):
             raise ValueError(f"{name} 的 API Key 以环境变量名引用")
+        if "label" in profile and (type(profile["label"]) is not str
+                                   or not 1 <= len(profile["label"].strip()) <= 60
+                                   or not profile["label"].isprintable()):
+            raise ValueError(f"{name} 的接入名称无效")
         catalog = profile.get("models_path")
         if catalog is not None and (not isinstance(catalog, str) or not re.fullmatch(r"/[a-zA-Z0-9/_-]+", catalog)
                                     or catalog.startswith("//")):

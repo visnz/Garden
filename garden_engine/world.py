@@ -10,8 +10,8 @@ from .definitions import aware_time, checksum, stable_name, starting_state
 
 
 CHARACTER_ACTIONS = {"idle", "observe", "move", "interest", "relationship", "activity"}
-ITEM_ACTIONS = {"take", "use"}
-WORLD_ACTIONS = {"idle", "observe", "local_event", "thread", "discover", "inform"} | ITEM_ACTIONS
+ITEM_ACTIONS = {"take", "use", "give"}
+WORLD_ACTIONS = {"idle", "observe", "local_event", "thread", "discover", "inform", "suggest_npc"} | ITEM_ACTIONS
 PROPOSAL = {"kind", "target", "detail", "refs", "visibility", "text"}
 PLAYER_RP_LIMIT = 1000
 TASK_ROUTES = {"character", "world", "summary"}
@@ -215,19 +215,32 @@ class Replay:
             if not row or not self.is_note(row) or target in self.deleted_notes:
                 raise ValueError("找不到可以删除的原话。")
             self.deleted_notes.add(target)
+        elif op == "npc_decision":
+            operation(event, {"op", "candidate", "approved"})
+            id_, approved = event["candidate"], event["approved"]
+            review = self.state["npc_suggestions"].get(id_) if type(id_) is str else None
+            if status == "archived" or type(approved) is not bool or not review or review["dismissed"]:
+                raise ValueError("找不到待确认的 NPC 卡")
+            if approved:
+                self.register_resident(id_, review)
+                del self.state["npc_suggestions"][id_]
+            else:
+                review["dismissed"] = True
         else:
             raise ValueError("未知事件类型")
 
     def commit_proposal(self, actor, proposal, id_):
-        with_quantity = type(proposal) is dict and proposal.get("kind") in ("take", "use")
-        operation(proposal, PROPOSAL | {"quantity"} if with_quantity else PROPOSAL)
+        action = proposal.get("kind") if type(proposal) is dict else None
+        extra = {"quantity", "recipient"} if action == "give" else {"quantity"} if action in ("take", "use") else set()
+        operation(proposal, PROPOSAL | extra)
         if type(actor) is not str or (actor != "world" and actor not in self.locked["actors"]):
             raise ValueError("提议主体未获授权")
         if self.state["lifecycle"] != "active":
             raise ValueError("休眠或归档时不接收提议")
         kind, target, detail, refs, scope, text = (proposal[k] for k in
             ("kind", "target", "detail", "refs", "visibility", "text"))
-        if (type(kind) is not str or kind not in (WORLD_ACTIONS if actor == "world" else CHARACTER_ACTIONS)
+        allowed_kinds = WORLD_ACTIONS | {"introduce_npc"} if actor == "world" else CHARACTER_ACTIONS
+        if (type(kind) is not str or kind not in allowed_kinds
                 or target is not None and type(target) is not str
                 or type(detail) is not str or type(text) is not str or not detail.strip() or not text.strip()
                 or len(detail) > 180 or len(text) > 500 or type(refs) is not list or len(refs) > 8
@@ -249,22 +262,32 @@ class Replay:
         if kind in {"idle", "discover"}:
             if target is not None:
                 raise ValueError("本操作需要空目标")
-        elif not entity or not visible(entity["visibility"], "world", "player" if public else actor):
+        elif not (kind in {"suggest_npc", "introduce_npc"} and target is None) and (
+                not entity or not visible(entity["visibility"], "world", "player" if public else actor)):
             raise ValueError("目标实体不在可见范围")
         if kind == "inform" and (not public or target not in self.event_knowledge or len(refs) != 1):
             raise ValueError("转述需公开送达指定角色，并引用一条已公开的原事件")
         evidence = {"detail": detail, "source": id_, "visibility": scope, "actor": actor}
         if kind in ITEM_ACTIONS:
-            self.apply_item(kind, target, proposal["quantity"], public, entity)
-        elif kind == "discover":
+            self.apply_item(kind, target, proposal["quantity"], public, entity, proposal.get("recipient"))
+        elif kind in {"discover", "suggest_npc", "introduce_npc"}:
             key = stable_name(detail)
             if not key or any(key in map(stable_name, [e["name"], *e["aliases"]]) for e in entities.values()):
                 raise ValueError("这个名称已有实体，应沿用稳定 ID")
             new_id = "entity_" + checksum(key)[:20]
-            if new_id in entities:
+            if new_id in entities or new_id in self.state["npc_suggestions"]:
                 raise ValueError("新实体 ID 冲突")
-            entities[new_id] = {"id": new_id, "name": detail, "kind": "object", "aliases": [],
-                                "visibility": scope, "neighbors": []}
+            if kind == "discover":
+                entities[new_id] = {"id": new_id, "name": detail, "kind": "object", "aliases": [],
+                                    "visibility": scope, "neighbors": []}
+            else:
+                if not public or len(detail) > 60 or (target is not None and entity["kind"] != "location"):
+                    raise ValueError("剧情 NPC 需要可公开的姓名和已知地点，地点未知时可留空")
+                review = {"name": detail, "description": text, "location": target, "source": id_, "refs": refs}
+                if kind == "suggest_npc":
+                    self.state["npc_suggestions"][new_id] = {**review, "dismissed": False}
+                else:
+                    self.register_resident(new_id, review)
         elif kind == "move":
             if not public:
                 raise ValueError("位置更新需要可公开的移动事件")
@@ -284,6 +307,12 @@ class Replay:
                 self.state["threads"][f"{target}:{scope}"] = {**evidence, "target": target}
 
 
+    def register_resident(self, id_, review):
+        self.state["entities"][id_] = {"id": id_, "name": review["name"], "kind": "npc", "aliases": [],
+                                       "visibility": "public", "neighbors": []}
+        self.state["position"][id_] = review["location"]
+        self.state["resident_cards"][id_] = {key: review[key] for key in ("description", "source", "refs")}
+
     def move_subject(self, actor, target):
         state = self.state
         if type(target) is not str:
@@ -296,7 +325,7 @@ class Replay:
             raise ValueError("从当前位置无法直接前往该地点")
         state["position"][actor] = target
 
-    def apply_item(self, kind, target, quantity, public, entity):
+    def apply_item(self, kind, target, quantity, public, entity, recipient):
         if (not public or entity["kind"] != "object" or type(quantity) is not int or not 1 <= quantity <= 999
                 or not self.events or self.events[-1]["event"]["op"] != "player_rp"):
             raise ValueError("物品变更需要公开的玩家 RP、物品目标和有效数量")
@@ -310,7 +339,19 @@ class Replay:
             inventory[target] = held + quantity
         elif held < quantity:
             raise ValueError("背包里的物品数量不足")
-        elif target in self.state["consumables"]:
+        elif kind == "give" or target in self.state["consumables"]:
+            if kind == "give":
+                person = self.state["entities"].get(recipient, {}) if type(recipient) is str else {}
+                positions = self.state["position"]
+                location = positions.get(recipient) if person else None
+                if person and recipient not in positions:
+                    location = next((npc.get("location_id") for npc in self.locked["mod"].get("residents", [])
+                                     if npc["id"] == recipient), None)
+                if (person.get("kind") not in {"character", "npc"} or person["visibility"] != "public"
+                        or location is None or location != positions["player"]):
+                    raise ValueError("赠送需要一个同场的已知收件人")
+                received = self.state["resident_items"].setdefault(recipient, {})
+                received[target] = received.get(target, 0) + quantity
             remaining = held - quantity
             if remaining:
                 inventory[target] = remaining

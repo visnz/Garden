@@ -14,6 +14,7 @@ from garden_engine.admin import AdminService
 from garden_engine.context import build_context, player_notes, public_entities, role_view
 from garden_engine.definitions import aware_time, checksum, definition, stable_name
 from garden_engine.prompts import build_messages
+from garden_engine.references import resolve_references
 from garden_engine.store import NotFound, WorldStore
 from garden_engine.world import ITEM_ACTIONS, PROPOSAL, forbidden_words, replay_records, unseen_in_text
 from garden_eval.api import encode
@@ -21,7 +22,8 @@ from garden_eval.cases import clean_object
 from garden_eval.templates import fields, load_template, parse_template, validate_card, validate_mod, validate_public_profile
 
 from .diagnostics import ServerLog, model_json
-from .queue import MIN_TURN_GAP_SECONDS, TurnQueue
+from .images import Illustrations
+from .queue import MIN_TURN_GAP_SECONDS, SupersededRP, TurnQueue, attempt_id
 from .runtime import Models, atomic_text, utc
 
 
@@ -56,6 +58,9 @@ JOB_ID = re.compile(r"[a-zA-Z0-9_-]{8,80}")
 VERDICT = {"decision": str, "reason": str, "initiative": (dict, type(None))}
 OOC_INSPIRATION = re.compile(r"灵感|建议|启发|接下来|怎么继续|怎么接|做点什么|能做什么|可以做什么|没想法|下一步")
 OOC_OPEN_TOPICS = {"这里", "这儿", "这个地方", "这个世界", "当前场景", "近况", "玩法", "规则"}
+ITEM_GUIDE = ("直接写动作就行，例如「行旅人拿起工作台上的黄铜铃」或「行旅人使用黄铜铃」。"
+              "输入 @ 可从词条里选具体物品或人物，例如「行旅人把 @草莓蛋糕 递给 @女儿」。"
+              "拾取要同场可拿，使用或赠送要先放在背包里。输入框下方的「指南」可以随时打开。")
 DISPLAY_TIMEZONES = {"Asia/Shanghai", "America/Chicago", "UTC"}
 DEFAULT_DISPLAY_TIMEZONE = "Asia/Shanghai"
 SIGN_REPAIRED = "玛丽换好了招牌的挂绳"
@@ -141,19 +146,30 @@ def mock_item_action(current):
         return None, None
     player = items["player"]
     scene = current["input"]["text"]
+    refs = current.get("turn", {}).get("entity_refs", [])
+    pinned_items = {ref["id"] for ref in refs if ref["kind"] == "object"}
     tracked = set(items["tracked"]) | set(items["held"])
     verbs = {"take": "拾起|拾取|捡起|拿起|拿走|收起", "use": "吃掉|吃下|吃了|用掉|使用",
              "observe": "看见|看看|看了看|留意到|注意到|端详|打量|看向"}
     for entry in current["entities"]:
         id_, name = entry["id"], entry["name"]
-        if id_ not in tracked:
+        if id_ not in tracked or (pinned_items and id_ not in pinned_items):
             continue
         names = "|".join(map(re.escape, sorted([name, *entry["aliases"]], key=len, reverse=True)))
         start = rf"^\s*(?:{re.escape(player)}\s*)?(?:先|伸手|轻轻|顺手|随后)*"
+        give = re.fullmatch(start + rf"(?:把|将)\s*(?:(一)\s*[个只份件枚])?\s*(?:{names})\s*(?:递给|送给|交给|给)\s*(.+?)[。！!\s]*", scene)
+        if give:
+            peers = [person for person in current["entities"] if person["kind"] in ("character", "npc")
+                     and any(stable_name(give[2]) == stable_name(label) for label in [person["name"], *person["aliases"]])]
+            if len(peers) == 1 and items["held"].get(id_, 0) > 0:
+                person, = peers
+                line = f"{player}把{name}递给{person['name']}。"
+                return {**action_of("give", id_, line, line), "quantity": 1, "recipient": person["id"]}, None
+            return None, "请确认背包里有这件物品，并写清要送给哪一位同场人物。"
         for kind, choices in verbs.items():
             end = r"(?:[，,]?(?:并)?放(?:进|入)背包)?" if kind == "take" else ""
-            match = re.fullmatch(start + rf"(?P<verb>{choices})(?:了)?(?:桌上|桌面上|篮子里|手里|背包里)?(?:的)?"
-                                  rf"(?:(?P<number>[0-9]{{1,3}}|[一二两三四五六七八九十])\s*[个只份件枚])?"
+            match = re.fullmatch(start + rf"(?P<verb>{choices})(?:了)?\s*(?:桌上|桌面上|篮子里|手里|背包里)?(?:的)?"
+                                  rf"(?:(?P<number>[0-9]{{1,3}}|[一二两三四五六七八九十])\s*[个只份件枚块])?\s*"
                                   rf"(?:{names})" + end + r"[。！!\s]*", scene)
             if not match:
                 continue
@@ -187,9 +203,13 @@ def mock_ooc(current, events):
     related = set(current["related_refs"])
     reference = next((item for item in events if item["id"] in related), None)
     if current["mode"] == "inspiration":
-        person = current["focus"] if current["focus_kind"] in ("npc", "character") else next(
-            (item["name"] for item in current["entities"] if item["kind"] == "character"), None)
+        present = current["present"]
+        person = current["focus"] if current["focus"] in present else next(iter(present), None)
         location = current["location"]
+        pause = "也可以暂时不接话，写下角色在这段停顿里注意到什么。"
+        if "换一批" in prompt and stable_name(pause) not in prompt:
+            opener = f"可以留心{person}手头的事，给对方一点先开口的空间。" if person else "可以先停下脚步，留意最容易被忽略的响动。"
+            return {"reply": opener + "\n\n" + pause, "refs": []}
         opener = f"可以先问{person}现在在忙什么，顺着回应决定要不要帮忙。" if person else "可以从眼前一个动作开场：停下来听听周围，再决定往哪里走。"
         follow = f"也可以从{location}附近一个你注意到的细节写起，先留个话头，看看谁会接。" if location else "如果想留一点余地，可以只写一段观察，让其他角色自行回应。"
         return {"reply": opener + "\n\n" + follow, "refs": []}
@@ -341,6 +361,11 @@ def mock_story(messages):
                 action = action_of("idle", None, "歇一会儿", f"{speaker}暂且停在原地。")
             text = encode(action)
         else:
+            parts = current.get("turn", {}).get("message_parts", [])
+            for cut, part in enumerate(parts[1:], 1):
+                if re.match(r"\s*(?:换个话题|另说一件事|另一件事|另外一件事)", part):
+                    return mock_completion(messages, encode({"decision": "allow", "reason": "两件独立的事",
+                                                            "initiative": None, "split_after": cut}))
             npc = next((e for e in entities if e["kind"] == "npc"), None)
             initiative = None
             if mode != "rp":
@@ -389,6 +414,7 @@ class Garden:
         self.drafts = self.data / "drafts"
         self.drafts.mkdir(parents=True, exist_ok=True)
         self.models = Models(self.data, self.root / "profiles.json", mock_story, vault=vault, adapter=adapter)
+        self.illustrations = Illustrations(self.data, self.models)
         self.diagnostics = ServerLog(self.data)
         self.store = WorldStore(self.data / "worlds.sqlite3")
         self.queue = TurnQueue(self.store)
@@ -556,7 +582,10 @@ class Garden:
                 "opening_recorded": "prologue" in replay.commands, "opening": replay.locked["mod"]["opening"]["text"], "featured": featured,
                 "narration": replay.state["narration"],
                 "history": events, "notes": player_notes(replay), "older": older, "pending": pending,
+                "npc_suggestions": [{"id": id_, "name": review["name"], "description": review["description"]}
+                                    for id_, review in replay.state["npc_suggestions"].items() if not review["dismissed"]],
                 "call_marks": self.story_call_marks(world, replay, events),
+                "background": self.models.background(world, replay.lineage),
                 "routes": {role: self.models.choose(replay, role) for role in ("character", "world")}}
 
     def guest_view(self, world):
@@ -621,7 +650,7 @@ class Garden:
 
     def trace(self, world):
         replay = self.store.load(OWNER, world)
-        pending = {item["job"]: item for item in self.queue.visible(OWNER, world)}
+        pending = {item["call_job"]: item for item in self.queue.visible(OWNER, world)}
         failures = self.queue.failures(OWNER, world)
         batches = {}
         for call in self.models.trace(world):
@@ -700,7 +729,7 @@ class Garden:
         mod = replay.locked["mod"]
         locations = {row["id"]: row for row in mod.get("locations", [])}
         start = replay.locked["player"].get("initial_location_id") or mod["opening"].get("location_id")
-        known = {"player", *replay.locked["actors"]}
+        known = {"player", *replay.locked["actors"], *replay.state["resident_cards"]}
         opening_known = mod["opening"].get("known_locations", [])
         if "known_locations" not in mod["opening"] and mod["manifest"]["mod_id"] == "greenhouse_trial":
             # Existing trial saves already place the suitcase by this station.
@@ -752,11 +781,12 @@ class Garden:
                 legacy_pocket = (mod["manifest"]["mod_id"] == "greenhouse_trial"
                                  and {id_, target} == {"glasshouse", "platform"})
                 links.append({"to": target, "kind": types.get(target, "pocket" if legacy_pocket else "walk")})
+            occupants = [{"id": actor, "name": entities[actor]["name"]} for actor, site in positions.items()
+                         if site == id_ and actor in entities]
             places.append({"id": id_, "name": entity["name"], "parent": known.get(location.get("parent_id"), {}).get("name"),
                            "adjacent": [known[edge["to"]]["name"] for edge in links], "links": links,
                            "current": positions.get("player") == id_, "reachable": id_ in routes,
-                           "present": [entities[actor]["name"] for actor, site in positions.items()
-                                       if site == id_ and actor in entities]})
+                           "present": [person["name"] for person in occupants], "occupants": occupants})
         return places
 
     def describe_item(self, replay, entities, item):
@@ -815,24 +845,40 @@ class Garden:
         entity = entities.get(entry)
         if entity is None:
             raise NotFound("词条不存在")
+        illustrated = entity["kind"] in ("object", "location") and self.illustrations.path(world, entry).is_file()
         other_names = {name for other_id, other in entities.items() if other_id != entry
                        for name in self.entity_names(other)}
         terms = {name for name in self.entity_names(entity) - other_names if len(name) >= 2}
         sources = self.related_public_records(replay, entity, terms, limit=12)
         if entity["kind"] == "object":
             description, source_id = self.describe_item(replay, entities, entity)
+            stock = replay.state["item_stock"].get(entry)
+            available = stock["quantity"] if stock and stock["location_id"] == replay.state["position"]["player"] else 0
             if source_id:
                 snapshot = role_view(replay, "player", public_only=True, limit=max(1, len(replay.events)))
                 evidence = next(record for record in snapshot if record["id"] == source_id)
                 sources = self.display_records(replay, [evidence]) + [record for record in sources if record["id"] != source_id]
-            return {"entity": entity, "identity": description, "sources": sources, "description_source": source_id}
-        return {"entity": entity, "identity": self.public_identity(replay, entities, entity), "sources": sources}
+            return {"entity": entity, "identity": description, "sources": sources, "description_source": source_id,
+                    "illustrated": illustrated, "item_access": {"held": replay.state["inventory"].get(entry, 0), "nearby": available}}
+        return {"entity": entity, "identity": self.public_identity(replay, entities, entity), "sources": sources,
+                "illustrated": illustrated}
 
-    def ooc(self, world, text, *, consent=False):
+    def illustration_entry(self, world, entry):
+        if not isinstance(entry, str) or not entry:
+            raise ValueError("请选择物品或地点")
+        if self.directory(world, entry)["entity"]["kind"] not in ("object", "location"):
+            raise ValueError("插画可用于已知物品或地点")
+        return self.illustrations.path(world, entry)
+
+    def ooc(self, world, text, *, consent=False, reply_to=None):
         if type(text) is not str or not text.strip() or len(text) > 500:
             raise ValueError("旁白问题需要 1–500 字")
         replay = self.store.load(OWNER, world)
+        if reply_to is not None:
+            return self.reply_inspiration(world, replay, reply_to, text, consent)
         query = stable_name(text)
+        if re.search(r"(?:怎么|如何).{0,8}(?:拿|使用|用|赠送|拾取|指代|引用).{0,8}(?:物品|背包|东西|物件)", query):
+            return {"reply": ITEM_GUIDE, "sources": []}
         identity = re.fullmatch(
             r"(?:请问|请)?(?:(?:谁是|介绍一下|介绍)(.+)|(.+?)(?:是谁|是什么人|是什么身份|是做什么的|是干什么的)[啊呀呢吗]*)",
             query,
@@ -858,10 +904,7 @@ class Garden:
             return {"reply": self.public_identity(replay, entities, entity),
                     "sources": self.related_public_records(replay, entity, terms, limit=3)}
 
-        known_names = {name for visible in entities.values() for name in self.entity_names(visible)}
-        undisclosed = {name for hidden_id, hidden in replay.state["entities"].items() if hidden_id not in entities
-                       for name in self.entity_names(hidden)} - known_names
-        withheld = (*forbidden_words(replay.locked, replay.events, "player"), *undisclosed)
+        withheld = self.narrator_withheld(replay, entities)
         if unseen_in_text(text, withheld):
             return {"reply": "这部分目前没有可用的已知资料。可以从你已经见到的人或事情聊起。", "sources": []}
 
@@ -875,7 +918,9 @@ class Garden:
         visible = list(entities.values())
         if entity:
             visible = [entity, *(item for item in visible if item["id"] != entity["id"])]
-        position = entities.get(replay.state["position"].get("player"))
+        positions = replay.state["position"]
+        site = positions.get("player")
+        position = entities.get(site)
         opening = replay.locked["mod"]["opening"]["text"]
         current = {
             "question": text.strip(),
@@ -883,6 +928,8 @@ class Garden:
             "focus": entity["name"][:80] if entity else None,
             "focus_kind": entity["kind"] if entity else None,
             "location": position["name"][:80] if position else None,
+            "present": [item["name"][:80] for id_, item in entities.items()
+                        if position and positions.get(id_) == site and item["kind"] in ("character", "npc")][:8],
             "opening": opening[:300] if not unseen_in_text(opening, withheld) else None,
             "entities": [{"name": item["name"][:80], "kind": item["kind"]} for item in visible[:24]],
             "related_refs": [record["id"] for record in related if record["id"] in evidence],
@@ -895,9 +942,9 @@ class Garden:
         try:
             response = self.models.call(profile, build_messages("world_ooc", current=current,
                                         memory={"events": excerpts}), f"{world}:{job}:world",
-                                        consent=consent, output=420)
-        except ValueError:
-            return {**self.narrator_fallback(current, excerpts, evidence, "世界模型暂时不可用，已用离线旁白回答。"),
+                                        consent=consent, accept_complete_json_at_limit=True)
+        except ValueError as error:
+            return {**self.narrator_fallback(current, excerpts, evidence, f"已用离线旁白。{error}"),
                     "call_id": job}
         answer = clean_object(response, {"reply": str, "refs": list})
         known_refs = {item["id"] for item in excerpts}
@@ -909,6 +956,49 @@ class Garden:
         return {"reply": answer["reply"].strip(),
                 "sources": [evidence[ref] for ref in dict.fromkeys(answer["refs"])], "call_id": job}
 
+    def narrator_withheld(self, replay, entities):
+        known_names = {name for entity in entities.values() for name in self.entity_names(entity)}
+        undisclosed = {name for id_, entity in replay.state["entities"].items() if id_ not in entities
+                       for name in self.entity_names(entity)} - known_names
+        return (*forbidden_words(replay.locked, replay.events, "player"), *undisclosed)
+
+    def reply_inspiration(self, world, replay, reply_to, text, consent):
+        history = role_view(replay, "player", public_only=True, limit=max(1, len(replay.events)))
+        index = next((i for i, row in enumerate(history)
+                      if row["id"] == reply_to and row["actor"] in replay.locked["actors"]), None)
+        if index is None:
+            raise ValueError("找不到可接话的公开角色回复")
+        withheld = self.narrator_withheld(replay, self.known_entities(replay))
+        rows = self.display_records(replay, history[max(0, index - 2):index + 1])
+        target = rows[-1]
+        if unseen_in_text(target["text"], withheld) or unseen_in_text(text, withheld):
+            raise ValueError("这条角色回复目前不能用于生成灵感")
+        quote = next(iter(reversed(re.findall(r'[「“]([^」”]+)[」”]', target["text"]))), target["text"])
+        hook = f"接住{target['speaker']}这句「{quote.strip().rstrip('。')[:85]}」。"
+        cue = "挑一个没说透的细节追问。" if "换一批" not in text else "从这句里挑一个细节，说说它让你的角色想到了什么。"
+        fallback = {"reply": hook + cue, "sources": [target]}
+        profile = self.models.choose(replay, "world")
+        if profile == "mock" or not consent:
+            return fallback
+        context = [{"speaker": row["speaker"], "text": row["text"][:500]} for row in rows[:-1]
+                   if not unseen_in_text(row["text"], withheld)]
+        messages = [
+            {"role": "system", "content": "为玩家提供如何接住目标角色发言的两个具体方向。每个方向一行，共不超过 100 字。"
+             "聚焦目标发言中的细节，两个方向应各问或回应不同的内容。保留玩家自行写 RP 的空间。"
+             "只使用输入中的公开事实，别预测结果、代写台词或虚构新线索。直接输出纯文字建议。"},
+            {"role": "user", "content": encode({"目标角色": target["speaker"], "目标发言": target["text"],
+                                                     "紧接之前的公开对话": context, "本次要求": text})},
+        ]
+        job = "ooc-" + uuid4().hex
+        try:
+            reply = self.models.call(profile, messages, f"{world}:{job}:world", consent=True,
+                                     output=320, structured=False).strip()
+        except ValueError as error:
+            return {**fallback, "note": f"已用离线提示。{error}", "call_id": job}
+        if len(reply) > 240 or unseen_in_text(reply, withheld):
+            return {**fallback, "note": "世界模型的答复未通过公开范围或篇幅校验，已用离线提示。", "call_id": job}
+        return {"reply": reply, "sources": [target], "call_id": job}
+
     @staticmethod
     def narrator_fallback(current, excerpts, evidence, note):
         answer = mock_ooc(current, excerpts)
@@ -917,6 +1007,9 @@ class Garden:
     def public_identity(self, replay, entities, entity):
         name = entity["name"]
         if entity["kind"] == "npc":
+            card = replay.state["resident_cards"].get(entity["id"])
+            if card:
+                return card["description"]
             resident = next((row for row in replay.locked["mod"].get("residents", [])
                              if row["id"] == entity["id"]), {})
             role = resident.get("role")
@@ -970,7 +1063,7 @@ class Garden:
             probe.append(key + "-rp", probe.state["version"], {"op": "player_rp", "text": text})
         return pending, entries
 
-    def turn(self, world, kind, job, version, *, text=None, minutes=None, consent=False, current=None, sent_at=None):
+    def turn(self, world, kind, job, version, *, text=None, minutes=None, consent=False, current=None, sent_at=None, queued=None):
         if kind not in {"rp", "advance", "auto"} or type(job) is not str or not JOB_ID.fullmatch(job):
             raise ValueError("请求类型或 ID 无效")
         if kind == "advance" and (type(minutes) is not int or not 1 <= minutes <= 1440):
@@ -988,17 +1081,19 @@ class Garden:
                 raise ValueError("请先唤醒存档")
             current = current or utc()
             pending, entries = self.draft_round(replay, key, kind, text, minutes, current)
+            known = self.known_entities(pending) if kind == "rp" else {}
+            scene_text, refs = resolve_references(text, known) if kind == "rp" else (text, [])
             origin = pending.state["position"].get("player")
             player_move = None
             if kind == "rp" and origin:
-                player_move = player_move_target(pending, text, self.known_entities(pending))
+                player_move = player_move_target(pending, scene_text, known)
                 if player_move:
                     pending.move_subject("player", player_move)
             actors = list(pending.locked["actors"])
             site = pending.state["position"].get("player")
             nearby = [a for a in actors if pending.state["position"].get(a) == site]
             candidates = nearby if kind == "rp" and site else (nearby or actors)
-            mentioned = [a for a in candidates if kind == "rp" and pending.locked["actors"][a]["name"] in text]
+            mentioned = [a for a in candidates if kind == "rp" and pending.locked["actors"][a]["name"] in scene_text]
             previous = next((r["event"]["actor"] for r in reversed(pending.events)
                              if r["event"].get("actor") in candidates), None)
             actor = candidates[0] if candidates else None
@@ -1008,10 +1103,12 @@ class Garden:
                 actor = mentioned[0]
             if kind == "auto":
                 return self.autonomous_step(world, job, version, pending, entries, actor, replay)
-            scene_input = ("rp", text) if kind == "rp" else None
+            scene_input = ("rp", scene_text) if kind == "rp" else None
             turn = {"mode": kind, "commit_pending": True,
                     "player_action_is_proposal": kind == "rp", "npc_low_frequency": True,
                     "scene_site": site}
+            if refs:
+                turn["entity_refs"] = refs
             if player_move:
                 turn["player_move"] = {"from": origin, "to": player_move}
             route_character = self.models.choose(pending, "character")
@@ -1027,6 +1124,8 @@ class Garden:
                               "possible_responders": [{"id": id_, "name": cards[id_]["name"]} for id_ in others]}
             proposal = self.ask_character(pending, actor, scene_input, route_character, base, "character",
                                           character_turn, consent) if actor else None
+            if queued:
+                self.queue.require_claim(OWNER, world, *queued[:2])
             invited = proposal.pop("invite", None) if proposal else None
             if support is None and invited in others:
                 support = invited
@@ -1049,6 +1148,10 @@ class Garden:
                     support_proposal = None
             world_turn = {**turn, "primary_actor": actor, "actor_positions": {
                 id_: pending.state["position"].get(id_) for id_ in cards}}
+            if queued:
+                self.queue.require_claim(OWNER, world, *queued[:2])
+                if len(queued[2]) > 1:
+                    world_turn["message_parts"] = [part[1] for part in queued[2]]
             if support_proposal:
                 world_turn["supporting_proposal"] = {"actor": support, **public_proposal(support_proposal)}
             response = self.models.call(route_world, build_context(
@@ -1058,6 +1161,16 @@ class Garden:
                 consent=consent, automated=kind == "auto")
             raw = model_json(response)
             verdict = clean_object(raw, VERDICT)
+            if queued:
+                self.queue.require_claim(OWNER, world, *queued[:2])
+                if len(queued[2]) > 1:
+                    split = clean_object(raw, {**VERDICT, "split_after": (int, type(None))})
+                    if split:
+                        cut = split.pop("split_after")
+                        if split["decision"] == "allow" and cut is not None and 0 < cut < len(queued[2]):
+                            self.queue.split(OWNER, world, *queued, cut, max(current, utc()).timestamp())
+                            raise SupersededRP()
+                        verdict = split
             hidden_entities = [name for e in replay.state["entities"].values() if e["visibility"] != "public"
                                for name in [e["name"], *e["aliases"]]]
             if not verdict:
@@ -1085,9 +1198,16 @@ class Garden:
                     and type(initiative["text"]) is str and type(proposal["text"]) is str
                     and stable_name(initiative["text"]) == stable_name(proposal["text"])):
                 initiative = None
-            item_action = initiative is not None and initiative.get("kind") in ("take", "use")
+            item_action = initiative is not None and initiative.get("kind") in ("take", "use", "give")
             if item_action and (kind != "rp" or verdict["decision"] != "allow"):
                 raise ValueError("物品变更必须来自已许可的玩家 RP")
+            if item_action:
+                items = {ref["id"] for ref in refs if ref["kind"] == "object"}
+                people = {ref["id"] for ref in refs if ref["kind"] in ("character", "npc")}
+                if items and initiative.get("target") not in items:
+                    raise ValueError("世界选择的物品与 @ 指代不符，请确认后重试。")
+                if initiative["kind"] == "give" and people and initiative.get("recipient") not in people:
+                    raise ValueError("世界选择的收件人与 @ 指代不符，请确认后重试。")
             if kind == "rp":
                 anchor_event = entries[-1][1]
                 anchor_event["rp_timing"] = {
@@ -1107,12 +1227,46 @@ class Garden:
             if initiative is not None and not item_action:
                 entries.append((key + "-world", {"op": "propose", "actor": "world", "proposal": initiative}))
             try:
-                records = self.store.apply_batch(OWNER, world, version, entries)
+                records = self.commit_turn(world, job, version, entries, queued=queued, current=current)
             except ValueError:
                 self.diagnostics.write("turn", kind, "error", world=world, job=job, validation="commit")
                 raise
             self.diagnostics.write("turn", kind, "committed", world=world, job=job,
                                    version=version + len(records), event_count=len(records))
+            return self.status(world)
+
+    def commit_turn(self, world, job, version, entries, *, queued=None, current=None):
+        def apply(events):
+            if not queued:
+                return self.store.apply_batch(OWNER, world, version, events)
+            batch, revision, _ = queued
+            with self.store.connect(write=True) as db:
+                self.queue.require_claim(OWNER, world, batch, revision, db)
+                records = self.store.append_batch(db, OWNER, world, version, events)
+                self.queue.finish(OWNER, world, batch, db=db, next_at=max(current, utc()).timestamp() + MIN_TURN_GAP_SECONDS)
+                return records
+
+        command, last = entries[-1]
+        kind = last["proposal"].get("kind") if last.get("actor") == "world" else None
+        if kind == "introduce_npc":
+            entries = [*entries[:-1], (command, {**last, "proposal": {**last["proposal"], "kind": "suggest_npc"}})]
+        try:
+            return apply(entries)
+        except ValueError:
+            if kind not in ("suggest_npc", "introduce_npc"):
+                raise
+            records = apply(entries[:-1])
+            self.diagnostics.write("turn", "world_validation", "skipped", world=world, job=job,
+                                   validation="npc_suggestion")
+            return records
+
+    def decide_npc(self, world, candidate, approved):
+        if type(candidate) is not str or not JOB_ID.fullmatch(candidate) or type(approved) is not bool:
+            raise ValueError("请选择一条建卡建议和确认结果")
+        with self.locks[world]:
+            replay = self.store.load(OWNER, world)
+            self.store.apply(OWNER, world, "npc-decision-" + candidate, replay.state["version"],
+                             {"op": "npc_decision", "candidate": candidate, "approved": approved})
             return self.status(world)
 
     def move_player(self, world, version, target, *, current=None):
@@ -1182,14 +1336,24 @@ class Garden:
             proposal["invite"] = item["invite"]
         return proposal
 
+    def set_background(self, world, settings):
+        with self.locks[world]:
+            replay = self.store.load(OWNER, world)
+            if replay.state["lifecycle"] == "archived":
+                raise ValueError("已归档存档的后台设置不可修改")
+            updated = self.models.set_background(world, replay.lineage, settings)
+            self.diagnostics.write("service", "background_settings", "ok", world=world, enabled=updated["enabled"],
+                                   daily_limit=updated["daily_limit"])
+            return self.status(world)
+
     def require_modes(self, routes, kind, consent):
         if kind == "auto" or not consent:
-            raise ValueError("真实模型目前只支持已确认的手动调用")
+            raise ValueError("真实模型的手动调用需要确认")
         for route in routes:
             if route != "mock" and route not in self.models.config["models"]:
                 raise ValueError("存档包含尚未配置的模型路由")
 
-    def enqueue_rp(self, world, job, text, consent=False, routes=None, current=None):
+    def enqueue_rp(self, world, job, text, consent=False, routes=None, current=None, *, separate=False):
         if type(job) is not str or not JOB_ID.fullmatch(job):
             raise ValueError("请求 ID 无效")
         replay = self.store.load(OWNER, world)
@@ -1202,6 +1366,8 @@ class Garden:
             return self.status(world)
         def validate(fragment):
             replay.control({"op": "player_rp", "text": fragment}, "player_rp")
+            if "@" in fragment:
+                resolve_references(fragment, self.known_entities(replay))
 
         validate(text)
         chosen = {role: self.models.choose(replay, role) for role in ("character", "world")}
@@ -1209,7 +1375,7 @@ class Garden:
             raise ValueError("模型路由已经改变，请刷新再发送")
         if any(route != "mock" for route in chosen.values()):
             self.require_modes(chosen.values(), "rp", consent)
-        self.queue.add(OWNER, world, job, text, chosen, (current or utc()).timestamp(), validate=validate)
+        self.queue.add(OWNER, world, job, text, chosen, (current or utc()).timestamp(), validate=validate, separate=separate)
         return self.status(world)
 
     def discard_rp(self, world, job):
@@ -1273,6 +1439,8 @@ class Garden:
             if world in seen or not self.locks[world].acquire(blocking=False):
                 continue
             seen.add(world)
+            revision = None
+            execution = job
             try:
                 replay = self.store.load(OWNER, world)
                 if replay.state["lifecycle"] == "sleeping":
@@ -1280,23 +1448,28 @@ class Garden:
                 work = self.queue.claim(OWNER, world, job, current.timestamp())
                 if work is None:
                     continue
-                text, routes, sent_at = work
-                if "turn-" + job + "-time" in replay.commands:
-                    self.queue.finish(OWNER, world, job, next_at=current.timestamp() + MIN_TURN_GAP_SECONDS)
+                text, routes, sent_at, revision, parts = work
+                execution = attempt_id(job, revision)
+                if "turn-" + execution + "-time" in replay.commands:
+                    self.queue.finish(OWNER, world, job, next_at=current.timestamp() + MIN_TURN_GAP_SECONDS, revision=revision)
                     continue
                 chosen = {role: self.models.choose(replay, role) for role in ("character", "world")}
                 if chosen != routes:
                     raise ValueError("模型路由已变化，请取回后重新发送")
-                result = self.turn(world, "rp", job, replay.state["version"], text=text, consent=True,
-                                   current=current, sent_at=sent_at)
-                reason = result.get("reason") if result.get("rejected") else None
-                self.queue.finish(OWNER, world, job, reason,
-                                  next_at=max(current, utc()).timestamp() + MIN_TURN_GAP_SECONDS)
+                result = self.turn(world, "rp", execution, replay.state["version"], text=text, consent=True,
+                                   current=current, sent_at=sent_at, queued=(job, revision, parts))
+                if result.get("rejected"):
+                    self.queue.finish(OWNER, world, job, result["reason"], revision=revision,
+                                      next_at=max(current, utc()).timestamp() + MIN_TURN_GAP_SECONDS)
                 performed.append(world)
+            except SupersededRP:
+                continue
             except (ValueError, KeyError, OSError) as error:
-                self.diagnostics.write("turn", "queued_rp", "error", world=world, job=job,
-                                       exception=type(error).__name__)
-                self.queue.finish(OWNER, world, job, str(error) or "本轮暂未提交")
+                try:
+                    self.queue.finish(OWNER, world, job, str(error) or "本轮暂未提交", revision=revision)
+                except SupersededRP:
+                    continue
+                self.diagnostics.write("turn", "queued_rp", "error", world=world, job=execution, exception=type(error).__name__)
             finally:
                 self.locks[world].release()
         return performed
@@ -1346,22 +1519,31 @@ class Garden:
         turn = {"mode": "scene" if scene else "auto", "cycle": cycle, "scene_site": pending.state["position"].get("player")}
         if role == "world":
             turn["actor_positions"] = {id_: pending.state["position"].get(id_) for id_ in pending.locked["actors"]}
-        messages = build_context(pending, "open_" + role, actor=actor if role == "character" else None, turn=turn)
-        answer = self.models.call("mock", messages, f"{world}:{job}:{role}", automated=True)
+        policy = self.models.background(world, replay.lineage)
+        profile = policy[role] if policy["enabled"] else "mock"
+        messages = build_context(pending, "open_" + role, actor=actor if role == "character" else None, turn=turn,
+                                 input_bytes=self.models.context_budget(profile))
+        try:
+            answer = self.models.call(profile, messages, f"{world}:{job}:{role}", automated=True,
+                                      background=(world, replay.lineage, role))
+        except ValueError:
+            self.diagnostics.write("turn", "background_call", "error", world=world, job=job, profile=profile, role=role)
+            raise
         if role == "character":
             proposal = self.parse_proposal(answer)
             author = actor
         else:
             verdict = clean_object(answer, VERDICT)
             if not verdict or verdict["decision"] != "none":
-                raise ValueError("离线世界步进返回无效")
+                self.diagnostics.write("turn", "world_validation", "rejected", world=world, job=job, profile=profile)
+                raise ValueError("后台世界模型返回无效")
             proposal = verdict["initiative"]
             if world_portrays_character(proposal, pending.locked["actors"]):
                 proposal = None
             author = "world"
         if proposal is not None:
             entries.append((f"turn-{job}-{role}", {"op": "propose", "actor": author, "proposal": proposal}))
-        records = self.store.apply_batch(OWNER, world, version, entries)
+        records = self.commit_turn(world, job, version, entries)
         self.diagnostics.write("turn", "scene" if scene else "auto", "committed", world=world, job=job,
                                version=version + len(records), event_count=len(records))
         return self.status(world)
@@ -1378,20 +1560,26 @@ class Garden:
                     continue
                 if any(not item["error"] for item in self.queue.visible(OWNER, world)):
                     continue
+                due, cycle = self.autonomy_schedule(replay)
                 scene = self.scene_schedule(replay)
+                if current < due and (scene is None or current < scene[0]):
+                    continue
+                policy = self.models.background(world, replay.lineage)
+                exhausted = policy["enabled"] and policy["used"] >= policy["daily_limit"]
                 if scene and current >= scene[0]:
                     _, actor, job = scene
-                    if not self.models.existing_attempt(f"{world}:{job}:character"):
+                    if ((not exhausted or policy["character"] == "mock")
+                            and not self.models.existing_attempt(f"{world}:{job}:character")):
                         version = replay.state["version"]
                         pending, entries = self.draft_round(replay, "turn-" + job, "scene", None, None, current)
                         self.autonomous_step(world, job, version, pending, entries, actor, replay, scene=True)
                         performed.append(world)
                         continue
-                due, cycle = self.autonomy_schedule(replay)
                 bucket = int(current.timestamp() // (30 * 60))
                 job = f"auto-{cycle:08d}-{bucket:08d}"
                 role = "character" if cycle % 2 else "world"
-                if current < due or self.models.existing_attempt(f"{world}:{job}:{role}"):
+                if (current < due or (exhausted and policy[role] != "mock")
+                        or self.models.existing_attempt(f"{world}:{job}:{role}")):
                     continue
                 self.turn(world, "auto", job, replay.state["version"], current=current)
                 performed.append(world)
