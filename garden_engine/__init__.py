@@ -1,0 +1,1 @@
+"""Deterministic Garden world primitives."""

@@ -1,0 +1,88 @@
+schema_version: '0.1'
+manifest:
+  mod_id: traveler
+  name: 远方的旅人
+  version: '0.1'
+  description: 拥有魔法、森林与小镇的幻想大陆；旅人可以远行，通信依靠信使。
+  language: zh-CN
+  narrative_mode: guided
+world:
+  premise: 拥有魔法、森林与小镇的幻想大陆；旅人可以远行，通信依靠信使。
+  era: ''
+  culture: ''
+  technology_and_magic: ''
+  atmosphere: 温柔、日常、感受优先
+constraints:
+  hard:
+  - 未被模组解释的现代技术不可凭空出现。
+  soft:
+  - 现有魔法知识有限，允许探索新魔法但须合理裁定。
+story:
+  goals:
+  - 逐步探寻旧遗迹的历史；允许角色选择是否参与及如何探索。
+  conflicts: []
+  seeds: []
+opening:
+  text: 旅人在旅馆收到一封提及森林旧遗迹的信。
+  location_id: inn
+  start_time: null
+visual:
+  style: 日式绘本插画
+locations:
+- id: town
+  neighbors: [inn, forest]
+  name: 南风镇
+  parent_id: null
+- id: inn
+  neighbors: [town]
+  name: 旅馆
+  parent_id: town
+- id: forest
+  neighbors: [town, ruins]
+  name: 森林
+  parent_id: null
+- id: ruins
+  neighbors: [forest]
+  name: 旧遗迹
+  parent_id: forest
+residents: []
+items: []
+calendar:
+  time_scale: 1
+  timezone: Asia/Shanghai
+  sync_real_holidays: true
+  add_holidays: []
+  remove_holidays:
+  - 现实春节
+  - 现实圣诞节
+lifecycle:
+  aging: true
+  illness: true
+  injury: true
+  natural_death: true
+  accidental_death: low
+  new_life: true
+  succession: false
+  resurrection: false
+time_travel:
+  fast_forward: true
+  manual_rewind: true
+  irreversible_confirmation: true
+  cycle: null
+  inheritance: []
+events:
+  negative_tendency: low
+  seeds: []
+  resolution_resources:
+  - 旅馆
+  - 医师
+  - 恢复魔法
+milestones: []
+activities: []
+visibility: limited
+narration:
+  style_pack: garden_default
+  length: 50
+  density: 50
+character_adaptation: ''
+hidden_seeds: true

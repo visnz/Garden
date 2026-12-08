@@ -1,0 +1,278 @@
+"""A small event reducer for the offline P1 world boundary."""
+
+from dataclasses import dataclass
+from datetime import timedelta
+from copy import deepcopy
+
+from garden_eval.templates import ID
+
+from .definitions import aware_time, checksum, stable_name, starting_state
+
+
+CHARACTER_ACTIONS = {"idle", "observe", "move", "interest", "relationship", "activity"}
+ITEM_ACTIONS = {"take", "use"}
+WORLD_ACTIONS = {"idle", "observe", "local_event", "thread", "discover", "inform"} | ITEM_ACTIONS
+PROPOSAL = {"kind", "target", "detail", "refs", "visibility", "text"}
+PLAYER_RP_LIMIT = 1000
+TASK_ROUTES = {"character", "world", "summary"}
+
+
+def visible(visibility, owner, viewer):
+    return visibility == "public" or visibility == "world" and viewer == "world" or (
+        visibility == "actor" and owner == viewer)
+
+
+def event_visible(event, viewer, public_only=False):
+    if event["event"]["op"] == "player_rp":
+        return True
+    if event["event"]["op"] != "propose":
+        return False
+    proposal = event["event"]["proposal"]
+    return proposal["visibility"] == "public" if public_only else visible(
+        proposal["visibility"], event["event"]["actor"], viewer)
+
+
+def resolve_entity(entities, label):
+    key = stable_name(label)
+    matches = {e["id"] for e in entities.values() if key in map(stable_name, [e["name"], *e["aliases"]])}
+    return next(iter(matches)) if len(matches) == 1 else None
+
+
+def strings(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from strings(item)
+
+
+def forbidden_words(locked, events, viewer):
+    yield from strings(locked["mod"].get("world_private", [])) if viewer != "world" else ()
+    for id_, card in locked["actors"].items():
+        if id_ != viewer:
+            yield from strings(card.get("private_seeds", []))
+    for rec in events:
+        data = rec["event"]
+        if data["op"] == "propose" and not event_visible(rec, viewer):
+            yield data["proposal"]["detail"]
+
+
+def unseen_in_text(text, words):
+    normalized = stable_name(text)
+    return any(needle in normalized for word in words if len(needle := stable_name(word)) >= 2)
+
+
+def operation(obj, expected):
+    if type(obj) is not dict or set(obj) != expected:
+        raise ValueError("事件字段不符合契约")
+
+
+@dataclass
+class Replay:
+    locked: dict
+    lineage: str = "fixture"
+
+    def __post_init__(self):
+        self.locked = deepcopy(self.locked)
+        self.events = []
+        self.commands = {}
+        self.state = starting_state(self.locked)
+        self.event_knowledge = {actor: {} for actor in self.locked["actors"]}
+
+    def append(self, command, expected, event):
+        if type(command) is not str or not command or len(command) > 160:
+            raise ValueError("命令 ID 需要非空且不超过 160 字")
+        if command in self.commands:
+            if self.commands[command]["event"] != event:
+                raise ValueError("命令 ID 已用于不同事件")
+            return None
+        if type(expected) is not int or expected != self.state["version"]:
+            raise ValueError("存档版本冲突")
+        event = deepcopy(event)
+        op = event.get("op") if type(event) is dict else None
+        id_ = "evt-" + checksum([self.lineage, command])[:24]
+        if op == "propose":
+            operation(event, {"op", "actor", "proposal"})
+            self.commit_proposal(event["actor"], event["proposal"], id_)
+            self.record_knowledge(event["actor"], event["proposal"], id_)
+        else:
+            self.control(event, op)
+        self.state["version"] += 1
+        record = {"id": id_, "command": command, "version": self.state["version"],
+                  "clock": self.state["clock"], "event": event}
+        self.events.append(record)
+        self.commands[command] = record
+        return record
+
+    def record_knowledge(self, actor, proposal, event_id):
+        firsthand = {"kind": "firsthand", "event": event_id}
+        if actor != "world":
+            self.event_knowledge[actor][event_id] = firsthand
+            return
+
+        kind, target = proposal["kind"], proposal["target"]
+        if kind == "inform":
+            about = proposal["refs"][0]
+            knowledge = self.event_knowledge[target]
+            heard = {"kind": "heard", "event": event_id, "about": about}
+            knowledge[event_id] = heard
+            if knowledge.get(about, {}).get("kind") != "firsthand":
+                knowledge[about] = heard
+        elif kind == "local_event" and proposal["visibility"] == "public":
+            if self.state["entities"][target]["kind"] == "location":
+                for observer, knowledge in self.event_knowledge.items():
+                    if self.state["position"][observer] == target:
+                        knowledge[event_id] = firsthand
+
+    def control(self, event, op):
+        status = self.state["lifecycle"]
+        if op == "advance":
+            unit = "seconds" if "seconds" in event else "minutes"
+            operation(event, {"op", unit})
+            value = event[unit]
+            limit = 31536000 if unit == "seconds" else 525600
+            if status != "active" or type(value) is not int or not 0 < value <= limit:
+                raise ValueError("时钟仅在运行态接受合法的正时间增量")
+            self.state["clock"] = (aware_time(self.state["clock"]) + timedelta(**{unit: value})).isoformat()
+        elif op == "lifecycle":
+            operation(event, {"op", "status"})
+            target = event["status"]
+            allowed = {"active": ("sleeping", "archived"), "sleeping": ("active", "archived"), "archived": ()}
+            if target not in allowed[status]:
+                raise ValueError("生命周期切换无效")
+            self.state["lifecycle"] = target
+        elif op == "routes":
+            operation(event, {"op", "routes"})
+            routes = event["routes"]
+            if (status == "archived" or type(routes) is not dict or routes.keys() - TASK_ROUTES
+                    or any(type(v) is not str or not ID.fullmatch(v) for v in routes.values())):
+                raise ValueError("模型路由无效")
+            self.state["routes"] = dict(routes)
+        elif op == "narration":
+            operation(event, {"op", "settings"})
+            settings = event["settings"]
+            operation(settings, {"length", "playfulness", "emoji"})
+            if (status == "archived" or type(settings["emoji"]) is not bool
+                    or any(type(settings[name]) is not int or not 0 <= settings[name] <= 100
+                           for name in ("length", "playfulness"))):
+                raise ValueError("叙事设置需要 0–100 的整数和有效的 Emoji 开关")
+            self.state["narration"] = dict(settings)
+        elif op == "wall_anchor":
+            operation(event, {"op", "at", "request_hash"} if "request_hash" in event else {"op", "at"})
+            if "request_hash" in event and (type(event["request_hash"]) is not str or len(event["request_hash"]) != 64):
+                raise ValueError("回合标识无效")
+            if status == "archived" or aware_time(event["at"]) < aware_time(self.state["wall_anchor"]):
+                raise ValueError("现实时间锚点无效")
+            self.state["wall_anchor"] = event["at"]
+        elif op == "player_rp":
+            operation(event, {"op", "text"})
+            text = event["text"]
+            if (status != "active" or type(text) is not str or not text.strip() or len(text) > PLAYER_RP_LIMIT
+                    or unseen_in_text(text, forbidden_words(self.locked, self.events, "player"))):
+                raise ValueError("玩家 RP 请求无效或涉及未公开信息")
+        else:
+            raise ValueError("未知事件类型")
+
+    def commit_proposal(self, actor, proposal, id_):
+        with_quantity = type(proposal) is dict and proposal.get("kind") in ("take", "use")
+        operation(proposal, PROPOSAL | {"quantity"} if with_quantity else PROPOSAL)
+        if type(actor) is not str or (actor != "world" and actor not in self.locked["actors"]):
+            raise ValueError("提议主体未获授权")
+        if self.state["lifecycle"] != "active":
+            raise ValueError("休眠或归档时不接收提议")
+        kind, target, detail, refs, scope, text = (proposal[k] for k in
+            ("kind", "target", "detail", "refs", "visibility", "text"))
+        if (type(kind) is not str or kind not in (WORLD_ACTIONS if actor == "world" else CHARACTER_ACTIONS)
+                or target is not None and type(target) is not str
+                or type(detail) is not str or type(text) is not str or not detail.strip() or not text.strip()
+                or len(detail) > 180 or len(text) > 500 or type(refs) is not list or len(refs) > 8
+                or any(type(ref) is not str for ref in refs) or len(refs) != len(set(refs))
+                or scope not in ("public", "world" if actor == "world" else "actor")):
+            raise ValueError("提议值超出职责、形状或长度限制")
+        public = scope == "public"
+        allowed = {rec["id"] for rec in self.events if event_visible(rec, actor, public)}
+        if set(refs) - allowed:
+            raise ValueError("提议引用了未获知或未公开的事件")
+        viewer = "player" if public else actor
+        entities = self.state["entities"]
+        hidden_names = (name for e in entities.values() if not visible(e["visibility"], "world", viewer)
+                        for name in [e["name"], *e["aliases"]])
+        if (unseen_in_text(detail + text, forbidden_words(self.locked, self.events, viewer))
+                or unseen_in_text(detail + text, hidden_names)):
+            raise ValueError("在提议中发现不可见信息")
+        entity = entities.get(target)
+        if kind in {"idle", "discover"}:
+            if target is not None:
+                raise ValueError("本操作需要空目标")
+        elif not entity or not visible(entity["visibility"], "world", "player" if public else actor):
+            raise ValueError("目标实体不在可见范围")
+        if kind == "inform" and (not public or target not in self.event_knowledge or len(refs) != 1):
+            raise ValueError("转述需公开送达指定角色，并引用一条已公开的原事件")
+        evidence = {"detail": detail, "source": id_, "visibility": scope, "actor": actor}
+        if kind in ITEM_ACTIONS:
+            self.apply_item(kind, target, proposal["quantity"], public, entity)
+        elif kind == "discover":
+            key = stable_name(detail)
+            if not key or any(key in map(stable_name, [e["name"], *e["aliases"]]) for e in entities.values()):
+                raise ValueError("这个名称已有实体，应沿用稳定 ID")
+            new_id = "entity_" + checksum(key)[:20]
+            if new_id in entities:
+                raise ValueError("新实体 ID 冲突")
+            entities[new_id] = {"id": new_id, "name": detail, "kind": "object", "aliases": [],
+                                "visibility": scope, "neighbors": []}
+        elif kind == "move":
+            current = entities.get(self.state["position"][actor], {})
+            if target not in current.get("neighbors", []) or target == self.state["position"][actor]:
+                raise ValueError("移动目标不相邻")
+            if not public:
+                raise ValueError("位置更新需要可公开的移动事件")
+            self.state["position"][actor] = target
+        elif kind in {"interest", "relationship", "activity"}:
+            if kind == "relationship" and (entity["kind"] not in {"npc", "character", "player"} or target == actor):
+                raise ValueError("关系只能描述主体对其他人物的态度")
+            self.state[{"interest": "interests", "relationship": "relationships", "activity": "activities"}[kind]][
+                f"{actor}:{target}:{scope}"] = {**evidence, "target": target}
+        elif kind in {"local_event", "thread"}:
+            if kind == "local_event":
+                key = f"{target}:{stable_name(detail)}"
+                if key in self.state["incidents"]:
+                    raise ValueError("同一独特事件已提交。请推进其后果或选用日常行动")
+                self.state["incidents"][key] = id_
+            else:
+                self.state["threads"][f"{target}:{scope}"] = {**evidence, "target": target}
+
+
+    def apply_item(self, kind, target, quantity, public, entity):
+        if (not public or entity["kind"] != "object" or type(quantity) is not int or not 1 <= quantity <= 999
+                or not self.events or self.events[-1]["event"]["op"] != "player_rp"):
+            raise ValueError("物品变更需要公开的玩家 RP、物品目标和有效数量")
+        inventory = self.state["inventory"]
+        held = inventory.get(target, 0)
+        if kind == "take":
+            stock = self.state["item_stock"].get(target)
+            if not stock or stock["location_id"] != self.state["position"]["player"] or stock["quantity"] < quantity:
+                raise ValueError("当前位置没有足够的物品可拾取")
+            stock["quantity"] -= quantity
+            inventory[target] = held + quantity
+        elif held < quantity:
+            raise ValueError("背包里的物品数量不足")
+        elif target in self.state["consumables"]:
+            remaining = held - quantity
+            if remaining:
+                inventory[target] = remaining
+            else:
+                inventory.pop(target)
+
+
+def replay_records(locked, records, lineage="fixture"):
+    world = Replay(locked, lineage)
+    for record in records:
+        if type(record) is not dict or set(record) != {"id", "command", "version", "clock", "event"}:
+            raise ValueError("存档事件格式无效")
+        appended = world.append(record["command"], world.state["version"], record["event"])
+        if appended != record:
+            raise ValueError("存档事件序列、时间或 ID 不一致")
+    return world

@@ -1,0 +1,16 @@
+schema_version: '0.1'
+style_id: garden_default
+version: '0.1'
+name: Garden 默认文风
+language: zh-CN
+source_manifest: []
+style_traits:
+  rhythm: 日常短动态，互动自然展开，重要场景适度细描
+  sentences: 长短结合，少套话
+  sensory: 以动作、神态、声音、气味与具体场景为主
+  dialogue: 符合人设，不机械问答
+  ellipsis: 允许留白
+avoid: [过度哲思, 说教, 强行升华, 重复情节, 堆砌辞藻]
+short_examples: []
+length_default: 50
+density_default: 50

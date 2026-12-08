@@ -1,0 +1,56 @@
+{
+  "providers": {
+    "deepseek": {
+      "region": "DeepSeek 官方 API，CNY 账户",
+      "base_url": "https://api.deepseek.com",
+      "api_key_env": "DEEPSEEK_API_KEY",
+      "models_path": "/models",
+      "options": {"thinking": {"type": "disabled"}}
+    },
+    "bailian": {
+      "region": "华北2（北京）",
+      "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+      "api_key_env": "DASHSCOPE_API_KEY",
+      "models_path": null,
+      "options": {"enable_thinking": false}
+    }
+  },
+  "models": {
+    "ds-flash": {
+      "provider": "deepseek", "model_id": "deepseek-flash",
+      "version": "DeepSeek-V4.1-Flash-1017",
+      "capabilities": ["text", "json_object", "thinking", "vision", "tools"],
+      "context_limit": 1048576, "timeout_seconds": 75, "max_output": 512,
+      "price_date": "2026-12-01", "currency": "CNY",
+      "price_source": "https://api-docs.deepseek.com/zh-cn/quick_start/pricing/",
+      "tariff": "deepseek_cny", "tiers": [[1048576, 2, 8, 0.04]]
+    },
+    "ds-pro": {
+      "provider": "deepseek", "model_id": "deepseek-v4-pro",
+      "version": "DeepSeek-V4-Pro-0813",
+      "capabilities": ["text", "json_object", "thinking", "tools"],
+      "context_limit": 1048576, "timeout_seconds": 75, "max_output": 512,
+      "price_date": "2026-12-01", "currency": "CNY",
+      "price_source": "https://api-docs.deepseek.com/zh-cn/quick_start/pricing/",
+      "tariff": "deepseek_cny", "tiers": [[1048576, 9, 27, 0.3]]
+    },
+    "qwen-flash": {
+      "provider": "bailian", "model_id": "qwen3.7-flash",
+      "version": "qwen3.7-flash-2026-07-15 at verification",
+      "capabilities": ["text", "json_object", "json_schema", "thinking", "tools"],
+      "context_limit": 1000000, "timeout_seconds": 75, "max_output": 512,
+      "price_date": "2026-12-01", "currency": "CNY",
+      "price_source": "https://help.aliyun.com/zh/model-studio/model-pricing",
+      "tariff": "standard", "tiers": [[32000, 0.2, 0.8, 0.04], [256000, 0.6, 2.4, 0.12], [1000000, 1.2, 4.8, 0.24]]
+    },
+    "qwen-max": {
+      "provider": "bailian", "model_id": "qwen4-max",
+      "version": "qwen4-max",
+      "capabilities": ["text", "json_object", "json_schema", "thinking", "vision", "tools"],
+      "context_limit": 1000000, "timeout_seconds": 75, "max_output": 512,
+      "price_date": "2026-12-01", "currency": "CNY",
+      "price_source": "https://help.aliyun.com/zh/model-studio/model-pricing",
+      "tariff": "standard", "tiers": [[1000000, 10, 30, null]]
+    }
+  }
+}

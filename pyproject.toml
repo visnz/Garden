@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=78"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "garden-eval"
+version = "0.3.0"
+description = "Garden 模型评测、设计模板检查及确定性存档引擎"
+requires-python = ">=3.11"
+dependencies = ["PyYAML==6.0.3"]
+
+[project.scripts]
+garden-eval = "garden_eval.__main__:main"
+garden-world = "garden_engine.__main__:main"
+garden-web = "garden_web.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["garden_eval*", "garden_engine*", "garden_web*"]
+
+[tool.setuptools.package-data]
+garden_eval = ["fixtures.json", "open_fixture.json"]
+garden_engine = ["prompt_book.json"]
+garden_web = ["static/*.html", "static/*.css", "static/*.js", "static/*.mjs"]

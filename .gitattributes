@@ -1,0 +1,4 @@
+garden_eval/*.py text eol=lf
+garden_eval/*.json text eol=lf
+garden_engine/*.py text eol=lf
+garden_engine/*.json text eol=lf

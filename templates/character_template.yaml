@@ -1,0 +1,30 @@
+schema_version: '0.1'
+card_id: example_character
+name: ''
+aliases: []
+species: ''
+identity: ''
+life_form_id: null
+# life_form 可按字段覆盖模组形态，只在确定时填写 needs / lifecycle / communication。
+age: null
+background: ''
+core_personality: ''
+values: []
+temperament: ''
+interests_and_abilities:
+  hobbies: []
+  preferences: []
+  knowledge_and_skills: []
+appearance:
+  description: ''
+  reference_assets: []
+speech_style: ''
+routine: ''
+initiative: ''
+independence: ''
+companionship_preference: ''
+player_relationship: ''
+player_address: ''
+npc_relationships: []
+private_seeds: []
+world_adaptation: ''

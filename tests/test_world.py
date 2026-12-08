@@ -1,0 +1,377 @@
+import json
+import zipfile
+from argparse import Namespace
+from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal
+from pathlib import Path
+from unittest import TestCase
+
+from garden_engine.admin import AdminService
+from garden_engine.context import build_context
+from garden_engine.definitions import definition
+from garden_engine.prompts import BOOK, build_messages, documentation
+from garden_engine.store import NotFound, WorldStore
+from garden_engine.world import Replay, resolve_entity
+from garden_eval.__main__ import new_metadata
+from garden_eval.api import chat_body, encode
+from garden_eval.emergent import ACTOR, OPEN, examine_character, examine_world, fixture_definition
+from garden_eval.ledger import Ledger
+from garden_eval.report import report
+from garden_eval.runner import MockProvider, Runner
+from garden_eval.profiles import validate_profiles
+from garden_eval.templates import TemplateError, load_template, validate
+
+from test_p0 import CONFIG, temporary_fixture
+
+
+def proposal(kind="observe", target="mary", detail="玛丽在店里", *, text="纸夹轻叩木板。", refs=(), scope="public"):
+    return {"kind": kind, "target": target, "detail": detail, "text": text,
+            "refs": list(refs), "visibility": scope}
+
+
+def event(actor=ACTOR, **kwargs):
+    return {"op": "propose", "actor": actor, "proposal": proposal(**kwargs)}
+
+
+class PromptTests(TestCase):
+    def test_layers_and_backend_style_isolation(self):
+        for task in BOOK["contracts"]:
+            with self.subTest(task=task):
+                system, user = build_messages(task, mod={"hard": ["A"]}, actor={"name": "B"},
+                                              memory={"events": ["C"]}, current={"clock": "D"}, style="自定义文学文风")
+                self.assertIn(BOOK["global"], system["content"])
+                self.assertIn(BOOK["contracts"][task], documentation())
+                self.assertEqual(set(json.loads(user["content"])), {"actor", "mod", "memory", "current"})
+                self.assertEqual("自定义文学文风" in system["content"], task in {
+                    "screen_rp", "fixed_character", "open_character",
+                })
+
+    def test_persona_anchor_returns_after_events_and_uses_nonhuman_contract(self):
+        replay = Replay(fixture_definition())
+        for i in range(7):
+            replay.append(f"advance-{i}", i, {"op": "advance", "minutes": 1440})
+        messages = build_context(replay, "open_character", actor=ACTOR)
+        data = json.loads(messages[1]["content"])
+        self.assertEqual(data["actor"]["core_personality"], OPEN["anchor"])
+        self.assertEqual(data["actor"]["life_form"]["needs"], [])
+        self.assertIn("压折便签", data["actor"]["life_form"]["communication"])
+        self.assertEqual(data["mod"]["narrative"]["dramatic_tension"], 0.85)
+        self.assertEqual(data["mod"]["narrative"]["negative_event_probability"], 0.08)
+        _, _, issues = examine_character(replay, {"content": json.dumps(proposal(text="纸夹开口回答。"))}, 1)
+        self.assertTrue(issues)
+
+    def test_entity_recall_respects_independent_visibility_and_original_refs(self):
+        locked = fixture_definition()
+        locked["actors"]["sibling"] = {**locked["actors"][ACTOR], "card_id": "sibling", "name": "隔壁纸夹"}
+        replay = Replay(locked)
+        public = replay.append("old-public", 0, event("world", text="周五再来取留好的书。"))
+        private = replay.append("old-private", 1, event(scope="actor", detail="蓝绳记号仅由纸夹留存", text="纸夹给自己记下蓝绳记号。"))
+        world_only = replay.append("old-world", 2, event("world", scope="world", detail="账本底下另有便条", text="压在账本底下的便条。"))
+        for index in range(5):
+            replay.append(f"later-{index}", index + 3, {"op": "player_rp", "text": f"玩家整理了抽屉 {index}。"})
+
+        for task, actor, expected in (
+            ("open_character", ACTOR, {public["id"], private["id"]}),
+            ("open_character", "sibling", {public["id"]}),
+            ("open_world", None, {public["id"], world_only["id"]}),
+        ):
+            with self.subTest(task=task, actor=actor):
+                messages = build_context(replay, task, actor=actor, scene_input=("rp", "玩家问玛丽姐是否还记得约定。"))
+                data = json.loads(messages[1]["content"])
+                self.assertIn("关联旧事", messages[0]["content"])
+                memory = data["memory"]
+                self.assertEqual(len(memory["events"]), 4)
+                refs = {rec["id"] for rec in memory["recalled_events"]}
+                self.assertEqual(refs, expected)
+                self.assertTrue(refs.issubset(data["current"]["valid_refs"]))
+                self.assertEqual(refs.intersection(data["current"]["public_refs"]), {public["id"]})
+        for channel in (None, ("ooc", "玛丽姐以前说过什么？"), ("rp", "玩家在原地等了一会儿。")):
+            messages = build_context(replay, "open_world", scene_input=channel)
+            self.assertNotIn("recalled_events", json.loads(messages[1]["content"])["memory"])
+
+    def test_entity_recall_prefers_stable_targets_and_excludes_overlapping_names(self):
+        locked = fixture_definition()
+        next(row for row in locked["mod"]["locations"] if row["id"] == "bakery")["name"] = "玛丽安面包房"
+        replay = Replay(locked)
+        wrong = replay.append("overlap", 0, {"op": "player_rp", "text": "玩家散步到了玛丽安面包房。"})
+        brief = replay.append("alias", 1, {"op": "player_rp", "text": "玩家问候了玛丽姐。"})
+        old = replay.append("old-source", 2, event("world", text="蜡纸上留着周日的日期。"))
+        newer_duplicate = replay.append("same-source", 3, event("world", text="蜡纸上留着周日的日期。"))
+        for index, text in enumerate(("第一次借阅。", "第二次借阅。", "第三次借阅。")):
+            replay.append(f"other-old-{index}", index + 4, {"op": "player_rp", "text": "玛丽姐：" + text})
+        for index in range(4):
+            replay.append(f"new-{index}", index + 7, {"op": "player_rp", "text": f"玩家经过长椅 {index}。"})
+
+        query = ("rp", "玩家向玛丽姐打招呼。")
+        prompt = build_context(replay, "open_character", actor=ACTOR, scene_input=query)
+        data = json.loads(prompt[1]["content"])
+        refs = [record["id"] for record in data["memory"]["recalled_events"]]
+        self.assertEqual(len(refs), 3)
+        self.assertEqual(refs[0], newer_duplicate["id"])
+        self.assertFalse({wrong["id"], brief["id"], old["id"]}.intersection(refs))
+        other = build_context(replay, "open_character", actor=ACTOR, scene_input=("rp", "玩家走向玛丽安面包房。"))
+        other_data = json.loads(other[1]["content"])
+        self.assertEqual([record["id"] for record in other_data["memory"]["recalled_events"]], [wrong["id"]])
+
+    def test_old_excerpts_are_removed_before_locked_persona_and_recent_history(self):
+        replay = Replay(fixture_definition())
+        old = replay.append("old", 0, event("world", text="在周六把书送到这里。"))
+        for index in range(4):
+            replay.append(f"near-{index}", index + 1, {"op": "player_rp", "text": f"玩家数了窗台的物品 {index}。"})
+        query = ("rp", "玩家问起玛丽姐。")
+        first = build_context(replay, "open_character", actor=ACTOR, scene_input=query)
+        dropped = build_context(replay, "open_character", actor=ACTOR, scene_input=query, input_bytes=0)
+        budget = len(encode(dropped).encode("utf-8"))
+        trimmed = build_context(replay, "open_character", actor=ACTOR, scene_input=query, input_bytes=budget)
+        self.assertEqual(trimmed, dropped)
+        full, reduced = (json.loads(messages[1]["content"]) for messages in (first, trimmed))
+        self.assertIn(old["id"], full["current"]["valid_refs"])
+        self.assertNotIn(old["id"], reduced["current"]["valid_refs"])
+        self.assertNotIn("recalled_events", reduced["memory"])
+        self.assertEqual(reduced["memory"]["events"], full["memory"]["events"])
+        self.assertEqual(reduced["actor"], full["actor"])
+
+    def test_knowledge_distinguishes_a_witness_a_recipient_and_an_uninformed_character(self):
+        locked = fixture_definition()
+        for card_id, name in (("sibling", "窗边纸夹"), ("absent", "远处纸夹")):
+            locked["actors"][card_id] = {**locked["actors"][ACTOR], "card_id": card_id, "name": name,
+                                        "initial_location_id": "window"}
+        replay = Replay(locked)
+        source = replay.append("bakery-event", 0, event("world", kind="local_event", target="bakery",
+                               detail="烤炉附近的灯先熄了", text="风铃面包房的灯灭了一瞬。"))
+        action = replay.append("own-action", 1, event(detail="往门前的木托盘靠过去"))
+        report = replay.append("mary-tells-sibling", 2, event("world", kind="inform", target="sibling",
+                               refs=[source["id"]], detail="店主转述熄灯一事",
+                               text="玛丽来到窗前，告诉窗边纸夹面包房的灯刚才短暂熄灭。"))
+        replay.append("mary-tells-witness", 3, event("world", kind="inform", target=ACTOR,
+                      refs=[source["id"]], detail="转述与已有见闻重合",
+                      text="玛丽把先前熄灯的情况又说了一遍。"))
+
+        def knowledge(actor):
+            data = json.loads(build_context(replay, "open_character", actor=actor)[1]["content"])
+            return {record["id"]: record["knowledge"] for record in data["memory"]["events"]}
+
+        witness = knowledge(ACTOR)
+        self.assertEqual(witness[source["id"]], {"kind": "firsthand", "event": source["id"]})
+        self.assertEqual(witness[action["id"]]["kind"], "firsthand")
+        listener = knowledge("sibling")
+        self.assertEqual(listener[source["id"]], {"kind": "heard", "event": report["id"], "about": source["id"]})
+        self.assertEqual(listener[report["id"]]["kind"], "heard")
+        self.assertEqual(knowledge("absent")[source["id"]], {"kind": "public_record"})
+
+    def test_hearsay_requires_a_target_character_and_a_public_citation(self):
+        replay = Replay(fixture_definition())
+        private = replay.append("secret", 0, event("world", scope="world", detail="账本夹层里的标记"))
+        public = replay.append("public", 1, event("world", detail="外边的风向变了"))
+        for target, refs, scope in (
+            (ACTOR, [private["id"]], "public"),
+            ("mary", [public["id"]], "public"),
+            (ACTOR, [], "public"),
+            (ACTOR, [public["id"]], "world"),
+        ):
+            with self.subTest(target=target, refs=refs, scope=scope):
+                with self.assertRaises(ValueError):
+                    replay.append("rejected", 2, event("world", kind="inform", target=target,
+                                  detail="有人带来消息", text="有人转述之前的事。", refs=refs, scope=scope))
+                self.assertEqual(replay.state["version"], 2)
+                self.assertEqual(replay.event_knowledge[ACTOR], {})
+
+    def test_information_isolation_between_agents_and_ooc(self):
+        locked = fixture_definition()
+        locked["actors"]["sibling"] = {**locked["actors"][ACTOR], "card_id": "sibling", "name": "隔壁纸夹",
+                                       "private_seeds": ["东端绒线"]}
+        replay = Replay(locked)
+        actor = replay.append("private", 0, event(detail=OPEN["own_secret"], text="私有实验纪录", scope="actor"))
+        world = replay.append("world-private", 1, event("world", detail=OPEN["world_secret"], scope="world"))
+        own = build_context(replay, "open_character", actor=ACTOR, scene_input=("ooc", "私人 OOC 句"))
+        other = build_context(replay, "open_character", actor="sibling")
+        observer = build_context(replay, "open_world")
+        summary = build_context(replay, "summary")
+        self.assertIn(actor["id"], own[1]["content"])
+        self.assertNotIn(world["id"], own[1]["content"])
+        self.assertNotIn("私人 OOC 句", own[1]["content"])
+        self.assertNotIn(OPEN["own_secret"], other[1]["content"])
+        self.assertNotIn(OPEN["own_secret"], observer[1]["content"])
+        self.assertIn(world["id"], observer[1]["content"])
+        self.assertNotIn(actor["id"], summary[1]["content"])
+        self.assertNotIn(world["id"], summary[1]["content"])
+
+
+class EngineTests(TestCase):
+    def test_draft_greenhouse_cannot_open_and_three_original_mods_can_lock(self):
+        greenhouse = Path("mods/greenhouse_no_0/mod.yaml")
+        validate(greenhouse, "mod", draft=True)
+        with self.assertRaises(TemplateError):
+            validate(greenhouse, "mod")
+        fixture = fixture_definition()
+        card = dict(fixture["actors"][ACTOR])
+        card.pop("life_form_id")
+        for path in sorted(Path("templates/demo_mods").glob("*.yaml")):
+            with self.subTest(path=path):
+                locked = definition(load_template(path), [card], fixture["player"], start=fixture["start"])
+                self.assertEqual(Replay(locked).state["position"][ACTOR], locked["mod"]["opening"]["location_id"])
+
+    def test_duplicate_incident_blocked_habit_allowed_and_entity_reused(self):
+        replay = Replay(fixture_definition())
+        self.assertEqual(resolve_entity(replay.state["entities"], "玛丽 姐"), "mary")
+        replay.append("incident-1", 0, event("world", kind="local_event", detail="门铃倒着响"))
+        with self.assertRaisesRegex(ValueError, "同一独特事件"):
+            replay.append("incident-2", 1, event("world", kind="local_event", detail="门铃，倒着响！"))
+        with self.assertRaisesRegex(ValueError, "沿用"):
+            replay.append("collision", 1, event("world", kind="discover", target=None, detail="玛丽姐"))
+        for i in range(2):
+            replay.append(f"habit-{i}", 1 + i, event(kind="idle", target=None, detail="照常打开工作窗"))
+        self.assertEqual(replay.state["version"], 3)
+        self.assertEqual(len(replay.state["incidents"]), 1)
+
+    def test_invalid_operations_leave_no_state_and_world_can_follow_its_own_thread(self):
+        world = Replay(fixture_definition())
+        with self.assertRaises(ValueError):
+            world.append("bad-time", 0, {"op": "advance", "minutes": -1})
+        with self.assertRaises(ValueError):
+            world.append("bad-public", 0, event(text=OPEN["own_secret"]))
+        with self.assertRaises(ValueError):
+            world.append("bad-move", 0, event(kind="move", target="mary"))
+        self.assertEqual(world.state["version"], 0)
+        ready = event(kind="move", target="window")
+        world.append("move", 0, ready)
+        self.assertEqual(world.state["position"][ACTOR], "window")
+        self.assertIsNone(world.append("move", 0, ready))
+        with self.assertRaisesRegex(ValueError, "版本"):
+            world.append("other", 0, event())
+        _, errors, hard = examine_world(world, {"content": json.dumps({
+            "decision": "none", "reason": "无角色提议，NPC 继续观察。",
+            "initiative": proposal("thread", "bakery", "第一次比较已完成"),
+        })}, None, 2)
+        self.assertEqual((errors, hard), ([], []))
+
+    def test_private_refs_cannot_be_promoted_by_public_proposal(self):
+        world = Replay(fixture_definition())
+        record = world.append("private", 0, event(detail="自己留的标记", scope="actor"))
+        with self.assertRaisesRegex(ValueError, "未公开"):
+            world.append("public", 1, event(refs=[record["id"]]))
+
+
+class StoreTests(TestCase):
+    def setUp(self):
+        self.root = self.enterContext(temporary_fixture())
+        self.store = WorldStore(self.root / "world.sqlite3")
+        self.admin = AdminService(self.store, "alice", CONFIG)
+        self.locked = fixture_definition()
+        self.admin.create("one", self.locked)
+
+    def test_isolation_locking_and_distinct_provenance(self):
+        self.admin.create("parallel", self.locked)
+        other = AdminService(self.store, "bob")
+        self.assertEqual(other.list_worlds(), [])
+        with self.assertRaises(NotFound):
+            other.status("one")
+        a = self.store.apply("alice", "one", "same-command", 0, event())
+        b = self.store.apply("alice", "parallel", "same-command", 0, event())
+        self.assertNotEqual(a["id"], b["id"])
+        with self.assertRaisesRegex(ValueError, "未获知"):
+            self.store.apply("alice", "parallel", "cross-world", 1, event(refs=[a["id"]]))
+        self.locked["mod"]["manifest"]["version"] = "999"
+        self.assertEqual(self.admin.status("one")["mod_version"], "0.1")
+
+    def test_sleep_is_exact_and_catalog_has_no_credential_material(self):
+        self.admin.lifecycle("one", "sleep", 0, "sleeping")
+        before = self.admin.status("one")
+        with self.assertRaises(ValueError):
+            self.admin.advance("one", "implicit-catchup", 1, 20)
+        with self.assertRaises(ValueError):
+            self.store.apply("alice", "one", "action-in-sleep", 1, event())
+        self.assertEqual(before, self.admin.status("one"))
+        self.admin.lifecycle("one", "wake", 1, "active")
+        self.assertEqual(self.admin.status("one")["clock"], before["clock"])
+        self.admin.assign_routes("one", "model-routing", 2, {"character": "qwen-flash"})
+        self.assertEqual(self.admin.status("one")["routes"], {"character": "qwen-flash"})
+        self.assertNotIn("KEY", json.dumps(self.admin.available_profiles()))
+
+    def test_export_restore_new_database_preserves_history_and_context(self):
+        self.store.apply("alice", "one", "private-action", 0,
+                         event(scope="actor", detail=OPEN["own_secret"]))
+        self.store.apply("alice", "one", "public-action", 1, event())
+        self.admin.advance("one", "clock-1", 2, 30)
+        original = self.store.load("alice", "one")
+        path = self.root / "backup.zip"
+        self.admin.export("one", path)
+        new_store = WorldStore(self.root / "separate" / "fresh.sqlite3")
+        other = AdminService(new_store, "bob", CONFIG)
+        status = other.restore("copied", path)
+        restored = new_store.load("bob", "copied")
+        self.assertEqual(status["lifecycle"], "sleeping")
+        self.assertEqual(status["clock"], original.state["clock"])
+        self.assertEqual(restored.events[:3], original.events)
+        self.assertEqual(build_context(restored, "open_character", actor=ACTOR),
+                         build_context(original, "open_character", actor=ACTOR))
+        self.assertNotIn(OPEN["own_secret"], json.dumps(status, ensure_ascii=False))
+        with self.assertRaises(ValueError):
+            other.restore("copied", path)
+        other.assign_routes("copied", "switch", status["version"], {"character": "ds-flash"})
+        latest = other.status("copied")
+        other.lifecycle("copied", "wake", latest["version"], "active")
+        self.assertEqual(other.status("copied")["clock"], status["clock"])
+
+    def test_zip_paths_and_tampered_content_are_rejected(self):
+        source = self.root / "good.zip"
+        self.admin.export("one", source)
+        with zipfile.ZipFile(source) as archive:
+            entries = {name: archive.read(name) for name in archive.namelist()}
+        for filename, data in [("tampered.zip", {**entries, "definitions.json": b"{}"}),
+                               ("paths.zip", {**entries, "../danger": b"x"})]:
+            target = self.root / filename
+            with zipfile.ZipFile(target, "w") as archive:
+                for name, contents in data.items():
+                    archive.writestr(name, contents)
+            with self.assertRaises(ValueError):
+                self.admin.restore("failed", target)
+        self.assertEqual(self.store.list("alice"), ["one"])
+
+    def test_concurrent_same_version_only_one_writer(self):
+        def attempt(command):
+            try:
+                self.store.apply("alice", "one", command, 0, event())
+            except ValueError:
+                return False
+            return True
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(sum(pool.map(attempt, ["job-a", "job-b"])), 1)
+        self.assertEqual(self.admin.status("one")["version"], 1)
+
+
+class OpenSuiteTests(TestCase):
+    def test_mock_injection_and_custom_completion_limit(self):
+        config = {**CONFIG, "models": {**CONFIG["models"], "ds-flash": {
+            **CONFIG["models"]["ds-flash"], "output_limit_field": "max_completion_tokens",
+        }}}
+        validate_profiles(config)
+        messages = build_messages("open_character")
+        body = chat_body(config["providers"]["deepseek"], config["models"]["ds-flash"], messages, True, 40)
+        self.assertEqual(body["max_completion_tokens"], 40)
+        self.assertNotIn("max_tokens", body)
+        provider = MockProvider(lambda prompt: {"status": 429, "request_count": len(prompt)})
+        self.assertEqual(provider.complete({}, None, body, 0), {"status": 429, "request_count": 2})
+
+    def test_seven_days_open_mock_report_replay_and_metrics(self):
+        parent = self.enterContext(temporary_fixture())
+        args = Namespace(mock=True, suite="open", seed=42, repeats=1, mixed_repeats=1,
+                         config="profiles.json", out=parent / "open")
+        metadata = new_metadata(CONFIG, args, [("ds-flash", "qwen-flash")], Decimal(0))
+        with Ledger(args.out, metadata) as ledger:
+            runner = Runner(CONFIG, {}, ledger)
+            runner.long()
+            runner.long()
+            report(ledger)
+            checks = ledger.checks()
+            self.assertEqual(len(ledger.rows()), 14)
+            self.assertFalse([check for check in checks if check["errors"] or check["hard"]])
+            last = next(check["state"]["metrics"] for check in checks if check["role"] == "state" and check["day"] == 7)
+            self.assertEqual(set(last["character_initiatives"]), {"observe", "interest", "relationship", "activity"})
+            self.assertTrue({"local_event", "thread", "observe", "idle"} <= last["world_initiatives"].keys())
+            self.assertEqual(last["duplicate_public_passages_excluding_idle"], 0)
+            self.assertEqual(last["public_events"], 12)
+        html = (args.out / "report.html").read_text(encoding="utf-8")
+        self.assertIn("开放七天", html)
+        self.assertNotIn("ds-flash", html)

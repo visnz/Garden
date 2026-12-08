@@ -1,0 +1,69 @@
+schema_version: '0.1'
+manifest:
+  mod_id: example
+  name: 示例世界
+  version: '0.1'
+  description: ''
+  language: zh-CN
+  narrative_mode: emergent_limited
+world:
+  premise: ''
+  era: ''
+  culture: ''
+  technology_and_magic: ''
+  atmosphere: ''
+narrative:
+  tendencies: []
+  dramatic_tension: null
+  negative_event_probability: null
+constraints:
+  hard: []
+  soft: []
+story:
+  goals: []
+  conflicts: []
+  seeds: []
+opening:
+  text: ''
+  location_id: null
+  start_time: null
+visual:
+  style: 日式绘本插画
+life_forms: {}
+locations: []
+residents: []
+items: []
+calendar:
+  time_scale: 1
+  timezone: Asia/Shanghai
+  sync_real_holidays: true
+  add_holidays: []
+  remove_holidays: []
+lifecycle:
+  aging: true
+  illness: true
+  injury: true
+  natural_death: true
+  accidental_death: low
+  new_life: true
+  succession: false
+  resurrection: false
+time_travel:
+  fast_forward: true
+  manual_rewind: true
+  irreversible_confirmation: true
+  cycle: null
+  inheritance: []
+events:
+  negative_tendency: low
+  seeds: []
+  resolution_resources: []
+milestones: []
+activities: []
+visibility: limited
+narration:
+  style_pack: garden_default
+  length: 50
+  density: 50
+character_adaptation: ''
+hidden_seeds: true

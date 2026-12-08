@@ -1,0 +1,18 @@
+schema_version: '0.1'
+name: ''
+address: ''
+identity: ''
+species: ''
+age: null
+background: ''
+appearance: ''
+reference_assets: []
+personality_optional: ''
+speech_habits: ''
+initial_location_id: null
+initial_relationships: []
+autopilot:
+  simple_actions: true
+  casual_dialogue: true
+  major_commitments: false
+  major_relationship_decisions: false

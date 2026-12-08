@@ -1,0 +1,15 @@
+.env
+.env.*
+!.env.example
+profiles.local.json
+reports/
+__pycache__/
+*.py[cod]
+.venv/
+/data/
+*.egg-info/
+/build/
+/dist/
+/.pytest_cache/
+/docs/Garden_完整上下文与开发交接报告.md
+/docs/Garden_梗理解机制_现状交接.md

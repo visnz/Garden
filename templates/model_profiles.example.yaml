@@ -1,0 +1,26 @@
+# 示例，不代表已核实的可用模型；执行日填写官方接入点与 model ID。
+providers:
+  deepseek:
+    base_url: https://api.deepseek.com
+    api_key_env: DEEPSEEK_API_KEY
+    protocol: openai_compatible
+  bailian:
+    base_url: null # 按账户区域和官方文档填写
+    api_key_env: DASHSCOPE_API_KEY
+    protocol: openai_compatible
+models: []
+# 每个 profile: id, provider, model_id, context_limit, max_output,
+# supports_json, timeout_seconds, price_version, price_input/output/cache, currency
+world_defaults:
+  character: null
+  world: null
+  memory: null
+  extraction: null
+  autopilot: null
+  image: null
+budget:
+  currency: CNY
+  daily_limit: null
+  monthly_limit: null
+  evaluation_run_limit: null # 未确认不得批量付费测试
+  low_cost_mode: false

@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#f4faff">
+  <title>Garden · 箱庭</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body class="watching">
+  <header class="top">
+    <a class="wordmark" href="/" aria-label="Garden 箱庭首页"><span class="mark" aria-hidden="true"></span>Garden <span class="wordmark-cn">箱庭</span></a>
+    <nav id="owner-nav" aria-label="主导航" hidden>
+      <button id="play-tab" class="nav active" aria-controls="play">游玩</button>
+      <button id="admin-tab" class="nav" aria-controls="admin">管理</button>
+    </nav>
+    <button id="session-action" class="quiet session-action" hidden>主人登录</button>
+  </header>
+  <main id="guest" class="guest-page">
+    <section id="guest-empty" class="empty">
+      <div class="pond" aria-hidden="true"></div>
+      <div class="empty-copy">
+        <h1>箱庭观览</h1>
+        <p id="guest-empty-message">正在查看是否有开放的世界。</p>
+      </div>
+    </section>
+    <section id="guest-world" class="guest-world" hidden>
+      <header>
+        <p id="guest-clock" class="muted"></p>
+        <h1 id="guest-title"></h1>
+      </header>
+      <div id="guest-reader" class="story-scroll" role="region" aria-label="公开动态" tabindex="0">
+        <ol id="guest-entries" class="entries"></ol>
+      </div>
+      <div id="guest-emoji" class="emoji-dock" aria-label="发送表情" role="group"></div>
+    </section>
+    <p id="guest-feedback" class="notice" role="status" hidden></p>
+  </main>
+  <dialog id="login-dialog" aria-labelledby="login-title">
+    <h2 id="login-title">主人登录</h2>
+    <p id="password-setup" class="muted" hidden>首次使用，请在 Garden 项目目录运行 Set-Garden-Password.cmd 设置主人密码。</p>
+    <form id="login-form">
+      <label>主人密码<input id="owner-password" type="password" name="password" required maxlength="256" autocomplete="current-password"></label>
+      <p id="login-feedback" class="notice error" role="alert" hidden></p>
+      <div class="row"><button class="primary" id="login-submit">登录</button><button class="quiet" id="login-cancel" type="button">取消</button></div>
+    </form>
+  </dialog>
+  <dialog id="demo-dialog" aria-labelledby="demo-title">
+    <h2 id="demo-title">选择试玩世界</h2>
+    <div id="demo-options" class="demo-options"></div>
+    <form method="dialog"><button class="quiet">关闭</button></form>
+  </dialog>
+  <p id="reaction-toast" class="reaction-toast" role="status" hidden></p>
+  <div id="owner-shell" class="layout" hidden>
+    <aside class="sidebar">
+      <details id="save-drawer" open>
+        <summary>存档</summary>
+        <div class="save-drawer-content">
+          <div id="world-list" class="worlds"></div>
+          <button id="new-trial" class="secondary full">创建试玩存档</button>
+          <div id="save-actions" class="save-actions" hidden>
+            <button id="lifecycle" class="quiet full">休眠</button>
+            <a id="export" class="quiet full" download>下载备份</a>
+          </div>
+          <form id="restore" class="restore">
+            <label class="upload">恢复备份<input id="archive" type="file" accept=".zip,application/zip" required></label>
+            <button type="submit" class="quiet full">导入为新存档</button>
+          </form>
+        </div>
+      </details>
+    </aside>
+    <main>
+      <p id="notice" class="notice" role="status" hidden></p>
+      <section id="play">
+        <div id="empty" class="empty">
+          <div class="pond" aria-hidden="true"></div>
+          <div class="empty-copy">
+            <h1>你的箱庭</h1>
+            <p>选一个世界，看看角色和这里的日常。</p>
+            <button id="begin" class="primary">开始试玩</button>
+          </div>
+        </div>
+        <div id="story" hidden>
+          <header class="scene-head">
+            <div>
+              <p id="clock" class="muted"></p>
+              <h1 id="title"></h1>
+              <p id="cast" class="muted"></p>
+              <p id="route-caption" class="muted"></p>
+            </div>
+            <button id="advance" class="debug-action" title="手动推进世界一小时并运行一轮，用于试玩和调试模组">
+              <span>调试</span>推进一小时
+            </button>
+          </header>
+          <div class="play-space" id="play-space" data-collection-open="false">
+            <nav class="story-tabs" aria-label="故事记录">
+              <div class="segmented">
+                <button id="featured-tab" class="active">精选动态</button>
+                <button id="history-tab">全部历史</button>
+              </div>
+              <div class="story-options">
+                <button id="relative-time" class="quiet" type="button" aria-pressed="false">相对时间</button>
+                <button id="collection-toggle" class="secondary" aria-controls="collection" aria-expanded="false">查阅资料</button>
+              </div>
+            </nav>
+            <div id="story-scroll" class="story-scroll" role="region" aria-label="游玩记录" tabindex="0">
+              <button id="older" class="quiet" hidden>加载更早历史</button>
+              <ol id="entries" class="entries journal" aria-live="polite"></ol>
+              <ol id="pending" class="entries journal" aria-label="待处理 RP"></ol>
+            </div>
+            <aside id="collection" aria-label="随身资料">
+              <div class="collection-heading">
+                <h2>随身资料</h2>
+                <nav class="segmented" aria-label="资料类型">
+                  <button id="directory-tab" aria-controls="directory" aria-pressed="true" class="active">人物</button>
+                  <button id="map-tab" aria-controls="map" aria-pressed="false">地点图</button>
+                  <button id="items-tab" aria-controls="items" aria-pressed="false">物品栏</button>
+                </nav>
+              </div>
+              <div id="collection-scroll" tabindex="0" role="region" aria-label="资料内容">
+                <details id="collection-management" class="collection-management" hidden>
+                  <summary>管理隐藏与移出</summary>
+                  <div id="collection-managed"></div>
+                </details>
+                <section id="directory" aria-label="已知人物"></section>
+                <section id="map" aria-label="已知地点图" hidden></section>
+                <section id="items" aria-label="物品栏" hidden></section>
+              </div>
+            </aside>
+            <form id="composer" class="composer">
+              <label class="sr-only" for="message">写下行动或提问</label>
+              <textarea id="message" rows="2" enterkeyhint="send" maxlength="1000" aria-describedby="channel-hint" placeholder="写下角色的行动，或用（（双层括号））问旁白"></textarea>
+              <div class="compose-actions">
+                <div><span id="channel-hint" class="muted">第三人称 RP · ((问题)) 或（（问题））问旁白</span>
+                <span class="key-hint">Enter 发送 · Shift+Enter 换行</span></div>
+                <button class="primary" id="send" type="submit">发送</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      </section>
+      <section id="admin" hidden>
+        <header class="admin-head"><h1>管理</h1></header>
+        <section class="panel">
+          <h2>访客观览</h2>
+          <p id="shared-world" class="muted">尚未开放存档。</p>
+          <div class="row">
+            <button id="share-current" class="secondary">公开当前存档</button>
+            <button id="stop-sharing" class="quiet" hidden>停止公开</button>
+          </div>
+          <div class="invite-panel">
+            <p id="invite-status" class="muted"></p>
+            <div class="row">
+              <button id="create-invite" class="secondary">生成本机测试邀请</button>
+              <button id="revoke-invite" class="quiet" hidden>撤销邀请</button>
+            </div>
+            <div id="invite-link-row" class="invite-link-row" hidden>
+              <label>本机测试链接<input type="url" id="invite-link" readonly></label>
+              <button id="copy-invite" class="quiet">复制链接</button>
+            </div>
+          </div>
+        </section>
+        <section class="panel">
+          <h2>模型接入</h2>
+          <form id="model-form">
+            <div class="fields">
+              <label>供应商<select id="provider"><option value="deepseek">DeepSeek</option><option value="bailian">阿里云百炼</option><option value="custom">自定义 OpenAI-compatible</option></select></label>
+              <label>档位名称<input id="profile-id" required maxlength="60" placeholder="例如 ds-flash"></label>
+              <label class="wide">Base URL<input id="endpoint" required type="url" maxlength="400"></label>
+              <label>模型 ID<input id="model-id" required maxlength="150"></label>
+              <label>API Key<input id="key" type="password" autocomplete="new-password" maxlength="600" placeholder="填写或更新本机密钥"></label>
+            </div>
+            <label class="check"><input id="json-mode" type="checkbox" checked>支持 JSON 模式</label>
+            <div class="row"><button class="primary">保存接入</button><span id="key-state" class="muted"></span></div>
+          </form>
+          <div class="row check-call"><label>连接测试<select id="check-profile"></select></label><button id="check-model" class="secondary">测试连接</button></div>
+        </section>
+        <section class="panel">
+          <h2>调用记录</h2>
+          <div id="usage" class="usage"></div>
+          <p class="muted">价格与预算暂缓。真实模型目前由手动操作触发。</p>
+        </section>
+        <section class="panel" id="route-panel" hidden>
+          <h2>当前存档的模型</h2>
+          <form id="routing">
+            <div class="fields"><label>角色<select id="route-character"></select></label><label>世界<select id="route-world"></select></label></div>
+            <button class="primary">保存路由</button>
+          </form>
+        </section>
+        <section class="panel">
+          <h2>时间显示</h2>
+          <form id="display-form" class="row">
+            <label>全局显示时区<select id="display-timezone">
+              <option value="Asia/Shanghai">UTC+8 · 中国标准时间（默认）</option>
+              <option value="America/Chicago">美国中部时间 · 自动处理夏令时</option>
+              <option value="UTC">UTC</option>
+            </select></label>
+            <button class="primary">保存时区</button>
+          </form>
+        </section>
+        <section class="panel" id="narration-panel" hidden>
+          <h2>当前世界的叙事设置</h2>
+          <form id="narration-form">
+            <div class="fields narration-fields">
+              <label>
+                <span class="narration-label">接梗与电波感 <output id="playfulness-label"></output></span>
+                <input id="narration-playfulness" type="range" min="0" max="100" step="5" value="50">
+              </label>
+              <label>
+                <span class="narration-label">回复篇幅 <output id="length-label"></output></span>
+                <input id="narration-length" type="range" min="0" max="100" step="5" value="50">
+              </label>
+            </div>
+            <label class="check"><input type="checkbox" id="narration-emoji">允许角色使用 Emoji</label>
+            <button class="primary">保存叙事设置</button>
+          </form>
+        </section>
+        <section class="panel" id="trace-panel" hidden>
+          <div class="trace-head">
+            <div><h2>回合调试</h2><p id="trace-world" class="muted"></p></div>
+            <button id="refresh-trace" class="secondary">刷新调用</button>
+          </div>
+          <ol id="trace-list" class="trace-list" aria-live="polite"></ol>
+        </section>
+        <section class="panel" id="draft-panel">
+          <h2>模组与角色草稿</h2>
+          <div class="fields">
+            <label>编辑对象<select id="draft-kind"><option value="mod">世界模组</option><option value="character">角色卡</option><option value="player">玩家卡</option></select></label>
+          </div>
+          <fieldset id="draft-public-profile" class="public-profile-form" hidden>
+            <legend>开场公开资料</legend>
+            <p class="muted">新存档开场可在角色词条查看。每项都可留白。</p>
+            <div class="fields">
+              <label>公开身份<input id="draft-public-identity" maxlength="60"></label>
+              <label>公开性别<input id="draft-public-gender" maxlength="30"></label>
+              <label class="wide">公开简介<textarea id="draft-public-intro" rows="2" maxlength="180"></textarea></label>
+            </div>
+          </fieldset>
+          <label>YAML 内容<textarea id="draft-text" class="editor" rows="15" spellcheck="false"></textarea></label>
+          <div class="row"><button id="draft-save" class="primary">保存草稿</button><button id="draft-open" class="secondary">从草稿开档</button></div>
+        </section>
+      </section>
+    </main>
+  </div>
+  <div id="row-hint" class="row-hint" role="tooltip" hidden></div>
+</body>
+</html>

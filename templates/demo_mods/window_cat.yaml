@@ -1,0 +1,79 @@
+schema_version: '0.1'
+manifest:
+  mod_id: window_cat
+  name: 窗边的猫猫
+  version: '0.1'
+  description: 现代住宅与附近街道，猫与陪伴者的日常。
+  language: zh-CN
+  narrative_mode: emergent_limited
+world:
+  premise: 现代住宅与附近街道，猫与陪伴者的日常。
+  era: ''
+  culture: ''
+  technology_and_magic: ''
+  atmosphere: 温柔、日常、感受优先
+constraints:
+  hard:
+  - 猫的行动符合本模组的普通猫设定；不凭空使用超自然能力。
+  soft: []
+story:
+  goals: []
+  conflicts: []
+  seeds: []
+opening:
+  text: 午后，猫趴在窗台，听见房门打开。
+  location_id: window
+  start_time: null
+visual:
+  style: 日式绘本插画
+locations:
+- id: home
+  neighbors: [window, street]
+  name: 家
+  parent_id: null
+- id: window
+  neighbors: [home]
+  name: 窗台
+  parent_id: home
+- id: street
+  neighbors: [home]
+  name: 附近街道
+  parent_id: null
+residents: []
+items: []
+calendar:
+  time_scale: 1
+  timezone: Asia/Shanghai
+  sync_real_holidays: true
+  add_holidays: []
+  remove_holidays: []
+lifecycle:
+  aging: true
+  illness: true
+  injury: true
+  natural_death: true
+  accidental_death: low
+  new_life: true
+  succession: false
+  resurrection: false
+time_travel:
+  fast_forward: true
+  manual_rewind: true
+  irreversible_confirmation: true
+  cycle: null
+  inheritance: []
+events:
+  negative_tendency: low
+  seeds: []
+  resolution_resources:
+  - 附近兽医
+  - 安全住宅
+milestones: []
+activities: []
+visibility: limited
+narration:
+  style_pack: garden_default
+  length: 50
+  density: 50
+character_adaptation: ''
+hidden_seeds: true
