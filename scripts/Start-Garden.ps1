@@ -24,7 +24,8 @@ if (-not $health -or $health.service -ne 'garden-local') {
         RedirectStandardError = (Join-Path $data 'service.stderr.log')
     }
     $child = Start-Process @options
-    for ($i = 0; $i -lt 40; $i++) {
+    # Loading existing saves can take a while; wait up to 30 seconds for health.
+    for ($i = 0; $i -lt 120; $i++) {
         $health = Read-GardenHealth
         if ($health -and $health.service -eq 'garden-local' -and $health.pid -eq $child.Id) { break }
         if ($child.HasExited) { break }
