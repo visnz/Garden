@@ -68,6 +68,7 @@ DEFAULT_DISPLAY_TIMEZONE = "Asia/Shanghai"
 SIGN_REPAIRED = "玛丽换好了招牌的挂绳"
 SIGN_REHUNG = "玛丽把招牌挂回面包房，照常开门"
 SCENE_IDLE = timedelta(minutes=10)
+ROUTINE_LABELS = {"sleep": "睡觉中", "meal": "用餐中", "rest": "歇息中"}
 MAP_RECENT_WINDOW = 80
 MOVE_CUE = re.compile(r"移动|前往|走进|走到|来到|过去|去|回|赶|逛|溜")
 CHARACTER_ROLES = ("character", "support")
@@ -120,8 +121,21 @@ def recovery_hint(error):
 
 def public_proposal(proposal):
     if proposal["visibility"] == "public":
-        return {field: value for field, value in proposal.items() if field != "text"}
+        return {field: value for field, value in proposal.items() if field not in ("text", "inner_voice")}
     return {field: proposal[field] for field in ("kind", "target", "visibility")}
+
+
+def pop_weather(raw):
+    """Split the optional top-level weather phrase out of a world verdict body."""
+    try:
+        obj = json.loads(raw)
+    except (ValueError, RecursionError):
+        return raw, None
+    if type(obj) is not dict or type(obj.get("weather")) is not str:
+        return raw, None
+    weather = obj["weather"].strip()
+    rest = {key: value for key, value in obj.items() if key != "weather"}
+    return json.dumps(rest, ensure_ascii=False), weather or None
 
 
 def world_portrays_character(initiative, cards):
@@ -596,6 +610,25 @@ class Garden:
         self.store.create(OWNER, world, locked, pending.events, lineage=lineage)
         return self.status(world)
 
+    def scene_status(self, replay):
+        state = replay.state
+        entities = state["entities"]
+        site = state["position"].get("player")
+        voices_on = state["narration"].get("status_bar", True)
+        cast = []
+        for id_, card in replay.locked["actors"].items():
+            place = entities.get(state["position"].get(id_), {})
+            activity = next((value["detail"][:40] for _, value in reversed(list(state["activities"].items()))
+                             if value["actor"] == id_ and value["visibility"] == "public"), None)
+            routine = replay.routine_of(id_)
+            cast.append({"id": id_, "name": card["name"],
+                         "location": place.get("name"), "here": state["position"].get(id_) == site,
+                         "routine": ROUTINE_LABELS.get(routine["phase"]) if routine else None,
+                         "activity": activity,
+                         "inner_voice": state["inner_voices"].get(id_) if voices_on else None})
+        scene = entities.get(site, {})
+        return {"weather": state.get("weather"), "site": scene.get("name"), "cast": cast}
+
     def status(self, world):
         replay = self.store.load(OWNER, world)
         manifest = replay.locked["mod"]["manifest"]
@@ -612,6 +645,7 @@ class Garden:
                 "authored_module": manifest["mod_id"].startswith("module-"),
                 "opening_recorded": "prologue" in replay.commands, "opening": replay.locked["mod"]["opening"]["text"], "featured": featured,
                 "narration": replay.state["narration"],
+                "scene_status": self.scene_status(replay),
                 "history": events, "notes": player_notes(replay), "older": older, "pending": pending,
                 "npc_suggestions": [{"id": id_, "name": review["name"], "description": review["description"]}
                                     for id_, review in replay.state["npc_suggestions"].items() if not review["dismissed"]],
@@ -1005,7 +1039,7 @@ class Garden:
                 pending, "open_world", character_proposal=public_proposal(proposal) if proposal else None,
                 turn=world_turn, input_bytes=self.models.context_budget(route_world)), base + ":world",
                 consent=consent, accept_complete_json_at_limit=True)
-            raw = model_json(response)
+            raw, weather = pop_weather(model_json(response))
             verdict = clean_object(raw, VERDICT)
             if not verdict:
                 self.diagnostics.write("turn", "world_validation", "error", world=world, job=job,
@@ -1035,6 +1069,9 @@ class Garden:
                 entries.append((key + "-character", {"op": "propose", "actor": actor, "proposal": proposal}))
             if initiative is not None:
                 entries.append((key + "-world", {"op": "propose", "actor": "world", "proposal": initiative}))
+            weather_event = self.weather_entry(pending, key, weather, world=world, job=job)
+            if weather_event:
+                entries.append(weather_event)
             try:
                 records = self.commit_turn(world, job, version, entries, current=current)
             except ValueError:
@@ -1358,7 +1395,7 @@ class Garden:
                 scene_input=scene_input, turn=world_turn,
                 input_bytes=self.models.context_budget(route_world)), base + ":world",
                 consent=consent, automated=kind == "auto", accept_complete_json_at_limit=True)
-            raw = model_json(response)
+            raw, weather = pop_weather(model_json(response))
             verdict = clean_object(raw, VERDICT)
             if queued:
                 self.queue.require_claim(OWNER, world, *queued[:2])
@@ -1449,6 +1486,10 @@ class Garden:
                     entries.append((key + "-support", {"op": "propose", "actor": support, "proposal": support_proposal}))
             if initiative is not None and not item_action and not new_place:
                 entries.append((key + "-world", {"op": "propose", "actor": "world", "proposal": initiative}))
+            if verdict["decision"] == "allow":
+                weather_event = self.weather_entry(pending, key, weather, world=world, job=job)
+                if weather_event:
+                    entries.append(weather_event)
             try:
                 records = self.commit_turn(world, job, version, entries, queued=queued, current=current)
             except ValueError:
@@ -1458,7 +1499,29 @@ class Garden:
                                    version=version + len(records), event_count=len(records))
             return self.status(world)
 
+    def weather_entry(self, pending, key, weather, *, world="", job=""):
+        if weather is None:
+            return None
+        skipped = not 1 <= len(weather) <= 30 or weather == pending.state.get("weather")
+        if not skipped:
+            hidden = [name for e in pending.state["entities"].values() if e["visibility"] != "public"
+                      for name in [e["name"], *e["aliases"]]]
+            skipped = (unseen_in_text(weather, forbidden_words(pending.locked, pending.events, "player"))
+                       or unseen_in_text(weather, hidden))
+        if skipped:
+            self.diagnostics.write("turn", "world_validation", "skipped", world=world, job=job, validation="weather")
+            return None
+        return (key + "-weather", {"op": "weather", "text": weather})
+
     def commit_turn(self, world, job, version, entries, *, queued=None, current=None):
+        expanded = []
+        for command, event in entries:
+            voice = event["proposal"].pop("inner_voice", None) if event["op"] == "propose" else None
+            expanded.append((command, event))
+            if type(voice) is str and voice.strip():
+                expanded.append((command + "-voice", {"op": "inner_voice", "actor": event["actor"],
+                                                      "text": voice.strip()[:60]}))
+
         def apply(events):
             if not queued:
                 return self.store.apply_batch(OWNER, world, version, events)
@@ -1469,16 +1532,16 @@ class Garden:
                 self.queue.finish(OWNER, world, batch, db=db, next_at=max(current, utc()).timestamp() + MIN_TURN_GAP_SECONDS)
                 return records
 
-        command, last = entries[-1]
+        command, last = expanded[-1]
         kind = last["proposal"].get("kind") if last["op"] == "propose" and last["actor"] == "world" else None
         if kind == "introduce_npc":
-            entries = [*entries[:-1], (command, {**last, "proposal": {**last["proposal"], "kind": "suggest_npc"}})]
+            expanded = [*expanded[:-1], (command, {**last, "proposal": {**last["proposal"], "kind": "suggest_npc"}})]
         try:
-            return apply(entries)
+            return apply(expanded)
         except ValueError:
             if kind not in ("suggest_npc", "introduce_npc"):
                 raise
-            records = apply(entries[:-1])
+            records = apply(expanded[:-1])
             self.diagnostics.write("turn", "world_validation", "skipped", world=world, job=job,
                                    validation="npc_suggestion")
             return records
@@ -1533,6 +1596,13 @@ class Garden:
             raise ValueError(f"角色档位 {profile} 已返回。{error} 本轮未入档，尚未调用世界模型。") from error
         if proposal and location is not None and proposal["kind"] == "observe" and proposal["target"] is None:
             proposal["target"] = location
+        if proposal and "inner_voice" in proposal:
+            voice = proposal["inner_voice"]
+            if len(voice) > 60 or unseen_in_text(voice, forbidden_words(pending.locked, pending.events, actor)):
+                world_name, job = base.split(":", 1)
+                self.diagnostics.write("turn", "character_validation", "skipped", world=world_name, job=job,
+                                       validation="inner_voice")
+                proposal.pop("inner_voice")
         return proposal
 
     def parse_proposal(self, raw, *, can_invite=False, can_pass=False):
@@ -1558,6 +1628,8 @@ class Garden:
         proposal = {field: item[field] for field in PROPOSAL}
         if can_invite and type(item.get("invite")) is str:
             proposal["invite"] = item["invite"]
+        if type(item.get("inner_voice")) is str and item["inner_voice"].strip():
+            proposal["inner_voice"] = item["inner_voice"].strip()
         return proposal
 
     def set_background(self, world, settings):
@@ -1760,7 +1832,8 @@ class Garden:
             proposal = self.parse_proposal(answer)
             author = actor
         else:
-            verdict = clean_object(model_json(answer), VERDICT)
+            raw, weather = pop_weather(model_json(answer))
+            verdict = clean_object(raw, VERDICT)
             if not verdict or verdict["decision"] != "none":
                 self.diagnostics.write("turn", "world_validation", "rejected", world=world, job=job, profile=profile)
                 raise ValueError("后台世界模型返回无效")
@@ -1768,6 +1841,9 @@ class Garden:
             if world_portrays_character(proposal, pending.locked["actors"]):
                 proposal = None
             author = "world"
+            weather_event = self.weather_entry(pending, f"turn-{job}", weather, world=world, job=job)
+            if weather_event:
+                entries.append(weather_event)
         if proposal is not None:
             entries.append((f"turn-{job}-{role}", {"op": "propose", "actor": author, "proposal": proposal}))
         records = self.commit_turn(world, job, version, entries)

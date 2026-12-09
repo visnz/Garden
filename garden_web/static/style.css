@@ -547,3 +547,10 @@ button.compact-name:hover{color:var(--deep);text-decoration:underline dotted;tex
   .author-cast-row label:first-child{grid-column:1/-1}
   .author-item-row,.author-item-row:has(button[hidden]){grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
 }
+.scene-status{display:flex;flex-wrap:wrap;align-items:flex-start;gap:.4rem .5rem;margin:.15rem 0 .5rem}
+.scene-overview{flex-basis:100%;font-size:.86rem}
+.status-chip{display:grid;gap:.1rem;max-width:16rem;padding:.34rem .55rem;border:1px solid var(--line,#d8d2c4);border-radius:.6rem;background:var(--panel,#fff)}
+.status-chip.here{border-color:var(--accent,#7a9)}
+.status-chip strong{font-size:.88rem}
+.status-chip .muted{font-size:.78rem}
+.status-chip .voice{font-size:.8rem;font-style:italic;quotes:"「" "」";color:var(--ink-soft,#675)}

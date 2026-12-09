@@ -305,6 +305,37 @@ class EngineTests(TestCase):
         _, context = build_context(dream, "open_character", actor="keeper")
         self.assertEqual(json.loads(context["content"])["mod"]["time_mode"], "dreamlike")
 
+    def test_weather_and_inner_voice_ops_validate_hide_secrets_and_replay(self):
+        replay = Replay(fixture_definition())
+        self.assertIsNone(replay.state["weather"])
+        replay.append("weather-1", 0, {"op": "weather", "text": "雪夜"})
+        self.assertEqual(replay.state["weather"], "雪夜")
+        replay.append("voice-1", 1, {"op": "inner_voice", "actor": ACTOR, "text": "想一直待在灯下。"})
+        self.assertEqual(replay.state["inner_voices"][ACTOR], "想一直待在灯下。")
+        replay.append("secret-1", 2, {"op": "propose", "actor": "world", "proposal": proposal(
+            kind="thread", target="mary", detail="暗渠里的字条", scope="world")})
+        for command, event in (
+                ("weather-2", {"op": "weather", "text": "雪" * 31}),
+                ("weather-3", {"op": "weather", "text": "暗渠里的字条旁下雪了"}),
+                ("voice-2", {"op": "inner_voice", "actor": "nobody", "text": "你好。"}),
+                ("voice-3", {"op": "inner_voice", "actor": ACTOR, "text": ""}),
+                ("voice-4", {"op": "inner_voice", "actor": ACTOR, "text": "我想着暗渠里的字条。"}),
+                ("voice-5", {"op": "inner_voice", "actor": ACTOR, "text": "想" * 61})):
+            with self.subTest(command=command), self.assertRaises(ValueError):
+                replay.append(command, replay.state["version"], event)
+        replay.append("narration-1", replay.state["version"], {"op": "narration",
+                      "settings": {"length": 50, "playfulness": 50, "emoji": False, "status_bar": False}})
+        self.assertFalse(replay.state["narration"]["status_bar"])
+        again = replay_records(replay.locked, replay.events)
+        self.assertEqual(again.state["weather"], "雪夜")
+        self.assertEqual(again.state["inner_voices"], replay.state["inner_voices"])
+        _, context = build_context(again, "open_world")
+        self.assertEqual(json.loads(context["content"])["current"]["weather"], "雪夜")
+        _, character_context = build_context(again, "open_character", actor=ACTOR)
+        rendered = json.loads(character_context["content"])
+        self.assertEqual(rendered["current"]["weather"], "雪夜")
+        self.assertNotIn("inner_voice", rendered["current"])
+
     def test_player_card_context_respects_scene_and_private_profile(self):
         locked = fixture_definition()
         locked["player"].update(gender="女性", appearance="戴一条绿围巾", background="旧日的秘密经历",

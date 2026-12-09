@@ -417,6 +417,7 @@ function renderStory(scroll = "preserve") {
   if (!save) return;
   $("title").textContent = save.name;
   $("cast").textContent = save.characters.join("、");
+  renderSceneStatus(save);
   const {character, world} = save.routes;
   $("route-caption").textContent = character === "mock" && world === "mock"
     ? "离线演示 · Mock" : "互动模型 · 角色 " + character + " ／ 世界 " + world;
@@ -1709,6 +1710,28 @@ function renderBackgroundUsage(background) {
   }
 }
 
+function renderSceneStatus(save) {
+  const box = $("scene-status");
+  const status = save.scene_status;
+  if (!status || !status.cast?.length) {
+    box.hidden = true;
+    box.replaceChildren();
+    return;
+  }
+  const overview = [status.weather, status.site].filter(Boolean).join(" · ");
+  const chips = status.cast.map(member => {
+    const chip = element("div", "", "status-chip" + (member.here ? " here" : ""));
+    chip.append(element("strong", member.name));
+    const bits = [member.here ? "在场" : member.location ?? "去向不明"];
+    bits.push(member.routine ?? member.activity ?? "");
+    chip.append(element("span", bits.filter(Boolean).join(" · "), "muted"));
+    if (member.inner_voice) chip.append(element("q", member.inner_voice, "voice"));
+    return chip;
+  });
+  box.replaceChildren(element("span", overview || "—", "scene-overview muted"), ...chips);
+  box.hidden = false;
+}
+
 const narrationLabels = {playfulness: ["含蓄", "自然", "爱接梗"], length: ["短", "适中", "长"]};
 function updateNarrationLabels() {
   for (const [key, names] of Object.entries(narrationLabels)) {
@@ -1721,6 +1744,7 @@ function renderNarrationSettings() {
   const settings = state.save?.narration ?? {playfulness: 50, length: 50, emoji: false};
   for (const key of Object.keys(narrationLabels)) $("narration-" + key).value = settings[key];
   $("narration-emoji").checked = settings.emoji;
+  $("narration-status-bar").checked = settings.status_bar ?? true;
   for (const input of $("narration-form").querySelectorAll("input")) {
     input.disabled = state.save?.lifecycle === "archived";
   }

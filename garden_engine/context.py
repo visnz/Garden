@@ -191,15 +191,17 @@ def build_context(replay, task, *, actor=None, scene_input=None, character_propo
             current["player"]["custom_fields"] = list(locked["player"]["custom_fields"])
     elif viewer_site is not None and viewer_site == player_site:
         current["player"] = profile_view(locked["player"], ("name", "nickname", "species", "gender", "appearance"))
+    if state.get("weather"):
+        current["weather"] = state["weather"]
+    scene = player_site if viewer == "world" else viewer_site
+    company = {id_: cast_card for id_, cast_card in locked["actors"].items()
+               if id_ != viewer and scene is not None and state["position"].get(id_) == scene}
+    if company:
+        current["company"] = [{"id": id_, **profile_view(cast_card, ("name", "appearance"))}
+                              for id_, cast_card in list(company.items())[:4]]
     if time_mode == "realistic":
         if card:
             actor_data["id"] = viewer
-        scene = player_site if viewer == "world" else viewer_site
-        company = {id_: cast_card for id_, cast_card in locked["actors"].items()
-                   if id_ != viewer and scene is not None and state["position"].get(id_) == scene}
-        if company:
-            current["company"] = [{"id": id_, **profile_view(cast_card, ("name", "appearance"))}
-                                  for id_, cast_card in list(company.items())[:4]]
         considered = locked["actors"] if viewer == "world" else [viewer, *company]
         routines = {id_: routine["phase"] for id_ in considered if (routine := replay.routine_of(id_))}
         if routines:

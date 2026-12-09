@@ -199,6 +199,7 @@
           </label>
         </div>
         <label class="check"><input type="checkbox" id="narration-emoji" name="emoji">允许角色使用 Emoji</label>
+        <label class="check"><input type="checkbox" id="narration-status-bar" name="status_bar">状态栏显示角色心声</label>
       </form>
     </section>
     <p id="save-settings-feedback" class="pending-error" role="status" hidden></p>
@@ -263,6 +264,7 @@
               </button>
             </div>
           </header>
+          <div id="scene-status" class="scene-status" hidden></div>
           <div class="play-space" id="play-space" data-collection-open="false">
             <nav class="story-tabs" aria-label="故事记录">
               <div class="segmented">

@@ -278,12 +278,28 @@ class Replay:
         elif op == "narration":
             operation(event, {"op", "settings"})
             settings = event["settings"]
-            operation(settings, {"length", "playfulness", "emoji"})
+            operation(settings, {"length", "playfulness", "emoji"} | ({"status_bar"} if "status_bar" in settings else set()))
             if (status == "archived" or type(settings["emoji"]) is not bool
+                    or type(settings.get("status_bar", True)) is not bool
                     or any(type(settings[name]) is not int or not 0 <= settings[name] <= 100
                            for name in ("length", "playfulness"))):
-                raise ValueError("叙事设置需要 0–100 的整数和有效的 Emoji 开关")
+                raise ValueError("叙事设置需要 0–100 的整数和有效的开关")
             self.state["narration"] = dict(settings)
+        elif op == "weather":
+            operation(event, {"op", "text"})
+            text = event["text"]
+            if (status != "active" or type(text) is not str or not 1 <= len(text.strip()) <= 30
+                    or unseen_in_text(text, forbidden_words(self.locked, self.events, "player"))):
+                raise ValueError("天气记录需要 1–30 字可公开的内容")
+            self.state["weather"] = text.strip()
+        elif op == "inner_voice":
+            operation(event, {"op", "actor", "text"})
+            actor, text = event["actor"], event["text"]
+            if (status != "active" or type(actor) is not str or actor not in self.locked["actors"]
+                    or type(text) is not str or not 1 <= len(text.strip()) <= 60
+                    or unseen_in_text(text, forbidden_words(self.locked, self.events, actor))):
+                raise ValueError("角色心声需要 1–60 字且不涉及他人私密")
+            self.state["inner_voices"][actor] = text.strip()
         elif op == "narrator":
             operation(event, {"op", "question", "reply"})
             question, reply = event["question"], event["reply"]

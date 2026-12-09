@@ -2151,6 +2151,63 @@ class GuestHTTPTests(TestCase):
         self.assertEqual(status, 200)
         self.assertFalse(state["owner"])
 
+    def inject_scene_fields(self, voice="想一直泡在热水里。", weather="雪夜"):
+        original = self.garden.models.mock.responder
+
+        def inject(messages):
+            response = original(messages)
+            task = messages[0]["content"].split("【任务与输出契约 · ", 1)[1].split("】", 1)[0]
+            message = response["body"]["choices"][0]["message"]
+            content = json.loads(message["content"])
+            if task == "open_character" and voice is not None:
+                content["inner_voice"] = voice
+            if task == "open_world" and weather is not None:
+                content["weather"] = weather
+            message["content"] = json.dumps(content, ensure_ascii=False)
+            return response
+
+        self.garden.models.mock.responder = inject
+        self.addCleanup(setattr, self.garden.models.mock, "responder", original)
+
+    def test_scene_status_collects_weather_inner_voice_and_respects_the_toggle(self):
+        owner = self.owner_cookie()
+        save = self.request("/api/save?world=trial", cookie=owner)[1]
+        self.assertEqual(save["scene_status"], {"weather": None, "site": "家", "cast": save["scene_status"]["cast"]})
+        self.assertTrue(all(member["inner_voice"] is None for member in save["scene_status"]["cast"]))
+        self.inject_scene_fields()
+        status, save, _ = self.request("/api/turn", {"world": "trial", "job": "voice-turn-1", "kind": "rp",
+            "text": "行旅人把手炉递给身边的人。", "version": save["version"]}, cookie=owner)
+        self.assertEqual(status, 200, save)
+        scene = save["scene_status"]
+        self.assertEqual(scene["weather"], "雪夜")
+        voiced = [member for member in scene["cast"] if member["inner_voice"]]
+        self.assertEqual([member["inner_voice"] for member in voiced], ["想一直泡在热水里。"])
+        full = self.garden.screenplay("trial", omniscient=True)
+        self.assertIn("【天气】雪夜", full)
+        self.assertIn("【心声】", full)
+        public = self.garden.screenplay("trial")
+        self.assertIn("【天气】雪夜", public)
+        self.assertNotIn("【心声】", public)
+        status, save, _ = self.request("/api/narration", {"world": "trial", "version": save["version"],
+            "settings": {"length": 50, "playfulness": 50, "emoji": False, "status_bar": False}}, cookie=owner)
+        self.assertEqual(status, 200, save)
+        self.assertTrue(all(member["inner_voice"] is None for member in save["scene_status"]["cast"]))
+        status, save, _ = self.request("/api/narration", {"world": "trial", "version": save["version"],
+            "settings": {"length": 50, "playfulness": 50, "emoji": False, "status_bar": True}}, cookie=owner)
+        self.assertEqual(status, 200, save)
+        self.assertIn("想一直泡在热水里。", [member["inner_voice"] for member in save["scene_status"]["cast"]])
+
+    def test_oversized_scene_fields_are_skipped_without_losing_the_turn(self):
+        owner = self.owner_cookie()
+        save = self.request("/api/save?world=trial", cookie=owner)[1]
+        self.inject_scene_fields(voice="想" * 61, weather="雪" * 31)
+        status, save, _ = self.request("/api/turn", {"world": "trial", "job": "voice-turn-2", "kind": "rp",
+            "text": "行旅人看了看窗外。", "version": save["version"]}, cookie=owner)
+        self.assertEqual(status, 200, save)
+        scene = save["scene_status"]
+        self.assertIsNone(scene["weather"])
+        self.assertTrue(all(member["inner_voice"] is None for member in scene["cast"]))
+
 
     def test_trial_picker_exposes_and_opens_three_valid_starters(self):
         owner = self.owner_cookie()
