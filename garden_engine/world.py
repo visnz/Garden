@@ -301,6 +301,17 @@ class Replay:
                     or unseen_in_text(text, forbidden_words(self.locked, self.events, actor))):
                 raise ValueError("角色心声需要 1–60 字且不涉及他人私密")
             self.state["inner_voices"][actor] = text.strip()
+        elif op == "digest":
+            operation(event, {"op", "text", "refs"})
+            text, refs = event["text"], event["refs"]
+            if (status == "archived" or type(text) is not str or not 1 <= len(text.strip()) <= 200
+                    or type(refs) is not list or not 1 <= len(refs) <= 12
+                    or any(type(ref) is not str for ref in refs) or len(refs) != len(set(refs))
+                    or unseen_in_text(text, forbidden_words(self.locked, self.events, "player"))):
+                raise ValueError("阶段回顾需要 1–200 字可公开内容和 1–12 条不重复来源")
+            public = {rec["id"] for rec in self.events if event_visible(rec, "player", public_only=True)}
+            if set(refs) - public:
+                raise ValueError("阶段回顾引用了未公开的事件")
         elif op == "narrator":
             operation(event, {"op", "question", "reply"})
             question, reply = event["question"], event["reply"]

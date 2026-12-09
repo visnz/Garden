@@ -11,12 +11,12 @@ from uuid import uuid4
 import yaml
 
 from garden_engine.admin import AdminService
-from garden_engine.context import build_context, player_notes, public_entities, role_view
+from garden_engine.context import build_context, event_view, player_notes, public_entities, role_view
 from garden_engine.definitions import aware_time, checksum, definition, stable_name
 from garden_engine.prompts import build_messages
 from garden_engine.references import resolve_references
 from garden_engine.store import NotFound, WorldStore
-from garden_engine.world import ITEM_ACTIONS, PROPOSAL, forbidden_words, replay_records, unseen_in_text
+from garden_engine.world import ITEM_ACTIONS, PROPOSAL, event_visible, forbidden_words, replay_records, unseen_in_text
 from garden_eval.api import encode
 from garden_eval.cases import clean_object
 from garden_eval.templates import fields, load_template, parse_template, validate_card, validate_mod, validate_public_profile
@@ -70,6 +70,7 @@ SIGN_REHUNG = "玛丽把招牌挂回面包房，照常开门"
 SCENE_IDLE = timedelta(minutes=10)
 ROUTINE_LABELS = {"sleep": "睡觉中", "meal": "用餐中", "rest": "歇息中"}
 AUTO_INSPIRE_QUESTION = "（主动灵感）接下来可以尝试什么？"
+DIGEST_INTERVAL = 20
 MAP_RECENT_WINDOW = 80
 MOVE_CUE = re.compile(r"移动|前往|走进|走到|来到|过去|去|回|赶|逛|溜")
 CHARACTER_ROLES = ("character", "support")
@@ -660,7 +661,7 @@ class Garden:
                                     for id_, review in replay.state["npc_suggestions"].items() if not review["dismissed"]],
                 "call_marks": self.story_call_marks(world, replay, events),
                 "background": self.models.background(world, replay.lineage),
-                "routes": {role: self.models.choose(replay, role) for role in ("character", "world")}}
+                "routes": {role: self.models.choose(replay, role) for role in ("character", "world", "summary")}}
 
     def guest_view(self, world):
         replay = self.store.load(OWNER, world)
@@ -1508,7 +1509,38 @@ class Garden:
                                    version=version + len(records), event_count=len(records))
             if kind == "rp":
                 self.auto_inspire(world, consent)
+                self.maybe_digest(world, consent)
             return self.status(world)
+
+    def maybe_digest(self, world, consent):
+        try:
+            replay = self.store.load(OWNER, world)
+            boundary = next((i for i in range(len(replay.events) - 1, -1, -1)
+                             if replay.events[i]["event"]["op"] == "digest"), -1)
+            fresh = [record for record in replay.events[boundary + 1:]
+                     if event_visible(record, "player", public_only=True) and not replay.is_note(record)]
+            if len(fresh) < DIGEST_INTERVAL:
+                return
+            profile = self.models.choose(replay, "summary")
+            if profile == "mock":
+                return
+            window = [event_view(record) for record in fresh[-24:]]
+            response = self.models.call(profile, build_messages(
+                "summary", memory={"events": window}), f"{world}:digest-{uuid4().hex[:12]}:summary",
+                consent=consent, accept_complete_json_at_limit=True)
+            answer = clean_object(response, {"summary": str, "refs": list})
+            valid = {record["id"] for record in fresh}
+            text = answer["summary"].strip() if answer else ""
+            if (not answer or not 1 <= len(text) <= 130 or not 1 <= len(answer["refs"]) <= 12
+                    or any(type(ref) is not str or ref not in valid for ref in answer["refs"])):
+                raise ValueError("摘要返回格式无效")
+            latest = self.store.load(OWNER, world)
+            self.store.apply(OWNER, world, "digest-" + uuid4().hex, latest.state["version"],
+                             {"op": "digest", "text": text, "refs": list(dict.fromkeys(answer["refs"]))})
+            self.diagnostics.write("turn", "digest", "committed", world=world, profile=profile)
+        except (ValueError, OSError) as error:
+            self.diagnostics.write("turn", "digest", "skipped", world=world,
+                                   exception=type(error).__name__)
 
     def auto_inspire(self, world, consent):
         try:
@@ -1689,7 +1721,7 @@ class Garden:
 
         validate(text)
         chosen = {role: self.models.choose(replay, role) for role in ("character", "world")}
-        if routes != chosen:
+        if type(routes) is not dict or any(routes.get(role) != current for role, current in chosen.items()):
             raise ValueError("模型路由已经改变，请刷新再发送")
         if any(route != "mock" for route in chosen.values()):
             self.require_modes(chosen.values(), "rp", consent)

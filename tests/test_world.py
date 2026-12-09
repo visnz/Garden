@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest import TestCase
 
 from garden_engine.admin import AdminService
-from garden_engine.context import build_context
+from garden_engine.context import build_context, role_view
 from garden_engine.definitions import definition
 from garden_engine.prompts import BOOK, build_messages, documentation
 from garden_engine.references import resolve_references
@@ -347,6 +347,29 @@ class EngineTests(TestCase):
         rendered = json.loads(character_context["content"])
         self.assertEqual(rendered["current"]["weather"], "雪夜")
         self.assertNotIn("inner_voice", rendered["current"])
+
+    def test_digest_ops_validate_refs_and_feed_long_term_memory(self):
+        replay = Replay(fixture_definition())
+        replay.append("public-1", 0, event("world", kind="observe", target="mary",
+                                           detail="玛丽擦了擦柜台", text="柜台的木纹亮了一点。"))
+        replay.append("public-2", 1, event(ACTOR, detail="纸夹看了看窗外", text="纸夹往窗外挪了挪。"))
+        first, second = (record["id"] for record in replay.events)
+        replay.append("digest-1", 2, {"op": "digest", "text": "下午店里安静，纸夹看了看窗外。",
+                                      "refs": [first, second]})
+        for command, event_ in (
+                ("digest-2", {"op": "digest", "text": "回顾" * 101, "refs": [first]}),
+                ("digest-3", {"op": "digest", "text": "引用了不存在的事件。", "refs": ["evt-none"]}),
+                ("digest-4", {"op": "digest", "text": "重复来源。", "refs": [first, first]}),
+                ("digest-5", {"op": "digest", "text": "没有来源。", "refs": []})):
+            with self.subTest(command=command), self.assertRaises(ValueError):
+                replay.append(command, replay.state["version"], event_)
+        self.assertEqual([row["kind"] for row in role_view(replay, "player", public_only=True)],
+                         ["observe", "observe"])
+        again = replay_records(replay.locked, replay.events)
+        _, context = build_context(again, "open_character", actor=ACTOR)
+        memory = json.loads(context["content"])["memory"]
+        self.assertEqual(memory["digests"][0]["text"], "下午店里安静，纸夹看了看窗外。")
+        self.assertEqual(memory["digests"][0]["refs"], [first, second])
 
     def test_player_card_context_respects_scene_and_private_profile(self):
         locked = fixture_definition()

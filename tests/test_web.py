@@ -1666,7 +1666,7 @@ class GuestHTTPTests(TestCase):
         status, prepared, _ = self.request("/api/routes", {"world": world, "version": initial["version"],
                                                            "routes": routes}, cookie=cookie)
         self.assertEqual(status, 200, prepared)
-        self.assertEqual(prepared["routes"], routes)
+        self.assertEqual(prepared["routes"], {**routes, "summary": "mock"})
         with patch.object(models.adapter, "complete", side_effect=lambda p, k, b, t: mock_story(b["messages"])) as complete:
             status, played, _ = self.request("/api/turn", {"world": world, "version": prepared["version"],
                 "kind": "rp", "job": "shared-gateway", "text": "青栗向林栗问好。", "consent": True}, cookie=cookie)
@@ -1722,7 +1722,7 @@ class GuestHTTPTests(TestCase):
         status, saved, _ = self.request("/api/background", request, cookie=cookie)
         self.assertEqual(status, 200, saved)
         self.assertEqual(saved["background"], {**settings, "used": 0})
-        self.assertEqual(saved["routes"], {"character": "mock", "world": "mock"})
+        self.assertEqual(saved["routes"], {"character": "mock", "world": "mock", "summary": "mock"})
         status, changed, _ = self.request("/api/background", {"world": "trial", "settings": {"daily_limit": 8}},
                                           cookie=cookie)
         self.assertEqual(status, 200, changed)
@@ -2232,6 +2232,43 @@ class GuestHTTPTests(TestCase):
         self.assertEqual(status, 200, save)
         self.assertIsNone(save["inspiration"])
 
+    def test_digest_compresses_public_events_after_the_interval_with_a_real_route(self):
+        owner = self.owner_cookie()
+        save = self.request("/api/save?world=trial", cookie=owner)[1]
+        self.assertEqual(save["routes"]["summary"], "mock")
+        for index in range(10):
+            status, save, _ = self.request("/api/turn", {"world": "trial", "job": f"digest-warm-{index}",
+                "kind": "rp", "text": f"行旅人做了第 {index} 件小事。", "version": save["version"]}, cookie=owner)
+            self.assertEqual(status, 200, save)
+        self.assertNotIn("\n【回顾】", self.garden.screenplay("trial", omniscient=True))
+
+        garden = self.garden
+
+        class StubModels:
+            def __getattr__(self, name):
+                return getattr(garden.models, name)
+
+            def choose(self, replay, task):
+                return "stub-summary" if task == "summary" else garden.models.choose(replay, task)
+
+            def call(self, profile, messages, job, **kwargs):
+                if not job.endswith(":summary"):
+                    return garden.models.call(profile, messages, job, **kwargs)
+                data = json.loads(messages[1]["content"])
+                ids = [event["id"] for event in data["memory"]["events"]]
+                return json.dumps({"summary": "这些天行旅人在家里忙了好几件小事。", "refs": ids[:3]},
+                                  ensure_ascii=False)
+
+        with patch.object(garden, "models", StubModels()):
+            garden.maybe_digest("trial", False)
+            garden.maybe_digest("trial", False)
+        text = self.garden.screenplay("trial", omniscient=True)
+        self.assertEqual(text.count("\n【回顾】"), 1)
+        self.assertIn("这些天行旅人在家里忙了好几件小事。", text)
+        replay = garden.store.load("local", "trial")
+        digest = next(record for record in replay.events if record["event"]["op"] == "digest")
+        self.assertEqual(len(digest["event"]["refs"]), 3)
+
 
     def test_trial_picker_exposes_and_opens_three_valid_starters(self):
         owner = self.owner_cookie()
@@ -2242,7 +2279,7 @@ class GuestHTTPTests(TestCase):
                 status, world, _ = self.request("/api/create", {"world": mod["mod_id"], "source": mod["mod_id"]}, cookie=owner)
                 self.assertEqual(status, 200, world)
                 self.assertTrue(world["name"].startswith(mod["name"]))
-                self.assertEqual(world["routes"], {"character": "mock", "world": "mock"})
+                self.assertEqual(world["routes"], {"character": "mock", "world": "mock", "summary": "mock"})
 
     def test_three_demo_modules_open_advance_export_restore_and_resume(self):
         source_cookie = self.owner_cookie()

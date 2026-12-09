@@ -1698,6 +1698,7 @@ function renderRoutes() {
   if (!state.settings || !state.save) return;
   modelOptions($("route-character"), state.save.routes.character);
   modelOptions($("route-world"), state.save.routes.world);
+  modelOptions($("route-summary"), state.save.routes.summary);
   const background = state.save.background;
   modelOptions($("background-character"), background.character);
   modelOptions($("background-world"), background.world);

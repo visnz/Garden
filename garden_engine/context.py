@@ -153,6 +153,10 @@ def build_context(replay, task, *, actor=None, scene_input=None, character_propo
     notes = player_notes(replay)[-4:]
     if notes:
         memory["player_notes"] = [{"clock": note["clock"], "text": note["text"][:240]} for note in notes]
+    digests = [record for record in replay.events if record["event"]["op"] == "digest"]
+    if digests:
+        memory["digests"] = [{"clock": record["clock"], "text": record["event"]["text"][:200],
+                              "refs": record["event"]["refs"]} for record in digests[-3:]]
     if viewer == "world":
         memory["private_notes"] = mod.get("world_private", [])
         allowed_mod["story_goals"] = mod["story"]["goals"]
