@@ -97,11 +97,15 @@ def model_format_error(raw):
 
 def recovery_hint(error):
     if "本轮上下文超过" in error:
-        return "点「重试」取回原文。若仍超限，可缩短合并发送的内容，或在存档设置临时切换超限的模型档位为 Mock。"
+        return "点「重试」取回原文。若再次超限，可分成几轮发送，或在「全局管理 → 模型接入」调大该档位的输入上限。"
     if "模型回复达到输出上限" in error:
         return "这次回复被截断了。点「重试」可带回原文。"
     if "等待供应商回复超时" in error:
         return "这次等供应商回复超时。点「重试」可带回原文。"
+    if " · HTTP 401 · " in error or " · HTTP 403 · " in error:
+        return "先在「全局管理 → 模型接入」检查这个档位的 Key 与访问权限，再点「重试」。"
+    if " · HTTP 429 · " in error:
+        return "供应商暂时限制调用。稍等后可点「重试」，也可以切换存档档位。"
     if "格式" in error or "JSON" in error or "提议缺少字段" in error or "提议对象" in error:
         return "点「重试」可带回原文。若同一档位反复返回这种格式，可以在存档设置换一个档位。"
     if "提议引用了" in error or "说明含未公开信息" in error:

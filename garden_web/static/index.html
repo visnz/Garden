@@ -319,6 +319,10 @@
                 <h2 id="story-debug-title">回合调试</h2>
                 <button id="refresh-story-debug" class="quiet" type="button">刷新</button>
               </div>
+              <div class="trace-background">
+                <p id="trace-background-mode" aria-live="polite"></p>
+                <button id="trace-background-settings" class="quiet" type="button">存档设置</button>
+              </div>
               <div id="story-debug-scroll" tabindex="0" role="region" aria-label="回合调试记录">
                 <ol id="story-debug-list" class="trace-list"></ol>
               </div>
@@ -600,6 +604,10 @@
                 <label class="wide">Base URL<input id="endpoint" required type="url" maxlength="400" placeholder="例如 https://api.example.com/v1"></label>
                 <label>模型 ID<input id="model-id" required maxlength="150"></label>
                 <label>API Key<input id="key" type="password" autocomplete="new-password" maxlength="600" placeholder="填写或更新本机密钥"></label>
+                <div class="field">
+                  <div class="info-label"><label for="model-input-limit">Garden 输入上限（KB）</label><button class="info-button" type="button" aria-label="Garden 输入上限说明" data-info="限制 Garden 发给模型的输入大小，包括规则、人设、历史和本轮原文。1 KB = 1024 字节。留空按档位默认值；上限提高后允许更长的请求，供应商仍有自己的 Token 限额。">i</button></div>
+                  <input id="model-input-limit" type="number" min="1" step="1" placeholder="默认 31.25">
+                </div>
                 <div class="wide row model-catalog-row"><button id="load-model-catalog" type="button" class="secondary">获取模型列表</button><label id="model-catalog-field" hidden>网关模型<select id="model-catalog"></select></label></div>
               </div>
               <label class="check"><input id="json-mode" type="checkbox" checked>支持 JSON 模式</label>

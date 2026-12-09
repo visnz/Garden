@@ -24,9 +24,18 @@ def utc():
     return datetime.now(timezone.utc)
 
 
-def input_budget(model, output):
+PROMPT_TARGET_BYTES = 16_128
+
+
+def default_input_budget(model, output):
     # UTF-8 bytes are a conservative bound. Leave room for the request envelope and output.
-    return min(16384, model["context_limit"] - min(output, model["max_output"])) - 256
+    return model["context_limit"] - min(output, model["max_output"]) - 256
+
+
+def input_budget(model, output):
+    if "web_input_kib" in model:
+        return model["web_input_kib"] * 1024
+    return default_input_budget(model, output)
 
 
 def model_id_for(provider, endpoint, model_id):
@@ -199,7 +208,9 @@ class Models:
                                   "label": value.get("label")}
             return {"providers": providers,
                     "models": [{"id": key, "provider": model["provider"], "model_id": model["model_id"],
-                                "json_mode": "json_object" in model["capabilities"]}
+                                "json_mode": "json_object" in model["capabilities"],
+                                "web_input_kib": model.get("web_input_kib"),
+                                "default_input_bytes": default_input_budget(model, 512)}
                                for key, model in self.config["models"].items()],
                     "usage": self.usage()}
 
@@ -251,6 +262,11 @@ class Models:
         if type(obj.get("json_mode")) is bool:
             capabilities = [cap for cap in model["capabilities"] if cap != "json_object"]
             model["capabilities"] = capabilities + (["json_object"] if obj["json_mode"] else [])
+        if "web_input_kib" in obj:
+            if obj["web_input_kib"] is None:
+                model.pop("web_input_kib", None)
+            else:
+                model["web_input_kib"] = obj["web_input_kib"]
         config["models"][profile_id] = model
         validate_profiles(config, require_prices=False)
         return api_key
@@ -355,7 +371,7 @@ class Models:
         if profile == "mock":
             return None
         with self.lock:
-            return input_budget(self.config["models"][profile], output)
+            return min(PROMPT_TARGET_BYTES, input_budget(self.config["models"][profile], output))
 
     def connection_key(self, provider_id, endpoint, key=""):
         key = key or self.vault.bound_key(provider_id, endpoint)
@@ -402,14 +418,17 @@ class Models:
                 if db.execute("SELECT 1 FROM usage WHERE job=?", (job,)).fetchone():
                     raise ValueError("已有此请求记录，请先查看历史")
                 background_world = None
-                if automated and not is_mock:
+                if automated and background is not None:
                     world, lineage, role = background
                     policy = self.read_background(db, world, lineage)
-                    if not policy["enabled"] or policy[role] != profile:
-                        raise ValueError("此档位未获后台调用授权")
-                    if self.background_used(db, world, datetime.fromisoformat(stamp)) >= policy["daily_limit"]:
-                        raise ValueError("此存档已达到 24 小时后台调用上限")
-                    background_world = world
+                    if is_mock:
+                        diagnostic["background_route"] = "mock_selected" if policy["enabled"] else "real_disabled"
+                    else:
+                        if not policy["enabled"] or policy[role] != profile:
+                            raise ValueError("此档位未获后台调用授权")
+                        if self.background_used(db, world, datetime.fromisoformat(stamp)) >= policy["daily_limit"]:
+                            raise ValueError("此存档已达到 24 小时后台调用上限")
+                        background_world = world
                 db.execute("""INSERT INTO usage(stamp,job,model,reserved,provider,model_id,diagnostic,background_world)
                               VALUES (?,?,?,?,?,?,?,?)""",
                            (stamp, job, profile, "0", "mock" if is_mock else model["provider"],
@@ -426,6 +445,8 @@ class Models:
         usage = result["usage"]
         status = result["status"]
         diagnostic.update(response_metadata(result, structured))
+        if raw.get("error_code") == "timeout":
+            diagnostic["failure"] = "timeout"
         complete_at_limit = (accept_complete_json_at_limit and result.get("finish_reason") == "length"
                              and diagnostic.get("json") == "object")
         error = status is None or not 200 <= status < 300 or (result.get("error") and not complete_at_limit)

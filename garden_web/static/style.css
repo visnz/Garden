@@ -352,14 +352,19 @@ button.compact-name:hover{color:var(--deep);text-decoration:underline dotted;tex
 .inventory-list button{display:flex;align-items:baseline;justify-content:space-between;gap:.5rem}
 .item-count{color:var(--deep);font-variant-numeric:tabular-nums;white-space:nowrap}
 .trace-head,.trace-meta{display:flex;align-items:flex-start;justify-content:space-between;gap:.75rem}
+.trace-background{display:flex;align-items:center;gap:.5rem;justify-content:space-between;padding:.5rem .9rem;
+  border-bottom:1px solid var(--line);font-size:.82rem;color:var(--muted)}
+.trace-background p{margin:0;min-width:0;overflow-wrap:anywhere}
+.trace-background button{flex:none;padding-inline:.45rem}
 .trace-head h2{margin-bottom:.35rem}
 .trace-head button{flex-shrink:0}
 .trace-list{display:grid;gap:.65rem;list-style:none;margin:.4rem 0 0;padding:0}
 .trace-turn{border:1px solid var(--line);border-radius:10px;padding:.65rem .8rem;min-width:0}
 .trace-meta span{color:var(--muted);font-size:.81rem}
+.trace-turn>time{font-size:.81rem}
 .trace-call{border-left:2px solid #c6e7ff;padding:.36rem 0 .18rem .6rem;margin-top:.6rem}
 .trace-call p,.trace-phrase{margin:.25rem 0 0;overflow-wrap:anywhere;white-space:pre-wrap}
-.trace-call strong{overflow-wrap:anywhere;font-size:.86rem}
+.trace-call summary{cursor:pointer;font-size:.86rem;font-weight:650;overflow-wrap:anywhere}
 #clock,#guest-clock{font-variant-numeric:tabular-nums}
 .pending-error,.hint-error{color:#904522}
 .journal .entry-ooc{background:#f0f6ff;border:1px solid #d6e4f9}

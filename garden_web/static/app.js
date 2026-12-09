@@ -1694,10 +1694,15 @@ function renderRoutes() {
 }
 
 function renderBackgroundUsage(background) {
+  const label = id => id === "mock" ? "Mock" : state.settings?.models.find(model => model.id === id)?.model_id ?? id;
+  const mode = background.enabled ? `后台角色 ${label(background.character)} · 世界 ${label(background.world)}`
+    : "后台使用 Mock · 付费调用已关闭";
   const suffix = background.used >= background.daily_limit && background.enabled ? " · 已达上限" : "";
-  const message = `过去 24 小时已调用 ${background.used} / ${background.daily_limit} 次${suffix}`;
-  const status = $("background-usage");
-  if (status.textContent !== message) status.textContent = message;
+  const usage = `过去 24 小时已调用 ${background.used} / ${background.daily_limit} 次${suffix}`;
+  for (const [id, text] of [["background-usage", mode + "。 " + usage], ["trace-background-mode", mode + suffix]]) {
+    const status = $(id);
+    if (status.textContent !== text) status.textContent = text;
+  }
 }
 
 const narrationLabels = {playfulness: ["含蓄", "自然", "爱接梗"], length: ["短", "适中", "长"]};
@@ -1750,6 +1755,10 @@ function showProviderProfile() {
   $("profile-id").readOnly = Boolean(profile);
   $("model-id").value = profile?.model_id ?? "";
   $("json-mode").checked = profile?.json_mode ?? false;
+  const inputLimit = $("model-input-limit");
+  inputLimit.value = profile?.web_input_kib ?? "";
+  inputLimit.placeholder = "默认 " + ((profile?.default_input_bytes ?? 32_000) / 1024)
+    .toLocaleString("zh-CN", {maximumFractionDigits: 2});
 }
 
 function modelConnection() {
@@ -1816,7 +1825,8 @@ let serverLogStamp = "";
 let serverLogLoading = false;
 const serverLogActions = {start: "服务启动", stop: "服务停止", character: "角色模型", world: "世界模型",
   support: "同场角色模型", check: "连接测试", rp: "玩家回合", advance: "手动推进", scene: "场景收尾", auto: "自主推进",
-  character_validation: "角色校验", world_validation: "世界校验", queued_rp: "队列处理", context_limit: "上下文超限"};
+  character_validation: "角色校验", world_validation: "世界校验", queued_rp: "队列处理",
+  context_limit: "上下文超限", background_call: "后台调用"};
 const serverLogResults = {ok: "完成", error: "失败", running: "调用中", committed: "已入档", rejected: "已拒绝", skipped: "已跳过"};
 const serverLogFields = {world: "存档", job: "回合 ID", role: "调用阶段", profile: "档位", provider: "供应商", model_id: "模型",
   http_status: "HTTP", seconds: "耗时（秒）", prompt_bytes: "请求上下文（字节）", structured: "程序要求 JSON",
@@ -1908,8 +1918,17 @@ async function loadTrace() {
 
 function renderTrace(save, turns) {
   const stamp = JSON.stringify([save.world, turns]);
-  if (stamp === traceStamp && $("story-debug-list").hasChildNodes()) return;
+  const list = $("story-debug-list");
+  if (stamp === traceStamp && list.hasChildNodes()) return;
   traceStamp = stamp;
+  const opened = new Set([...list.querySelectorAll("details[open]")].map(row => row.dataset.traceKey));
+  function detail(key, title) {
+    const section = element("details", "", "trace-call");
+    section.dataset.traceKey = key;
+    section.open = opened.has(key);
+    section.append(element("summary", title));
+    return section;
+  }
   const kinds = {rp: "玩家 RP", auto: "自主推进", manual: "手动回合", ooc: "旁白 OOC"};
   const rows = turns.map(turn => {
     const row = element("li", "", "trace-turn");
@@ -1918,34 +1937,52 @@ function renderTrace(save, turns) {
     if (turn.kind === "ooc") stateLabel = "只读问答";
     else if (turn.committed) stateLabel = turn.error ? "仅原话入档" : "已入档";
     else if (turn.waiting) stateLabel = "等待调用";
+    else if (!turn.calls.length && turn.error?.includes("本轮上下文超过")) stateLabel = "本地拦截";
     else if (!turn.error && turn.calls.some(call => !call.outcome)) stateLabel = "调用中";
-    heading.append(element("strong", kinds[turn.kind]), element("span", stateLabel));
+    const kind = turn.kind === "auto" && turn.job.startsWith("scene-") ? "场景收尾" : kinds[turn.kind];
+    heading.append(element("strong", kind), element("span", stateLabel));
     row.append(heading);
-    if (turn.text) row.append(element("p", turn.text, "trace-phrase"));
+    const stamp = turn.stamp ?? turn.calls.at(-1)?.stamp;
+    if (stamp) row.append(element("time", formatTime(stamp), "muted"));
     if (turn.error) {
-      if (turn.stamp) row.append(element("p", formatTime(turn.stamp), "muted"));
       row.append(element("p", turn.error, "pending-error trace-phrase"));
       if (turn.hint) row.append(element("p", turn.hint, "muted trace-phrase"));
     }
+    if (turn.text) {
+      const input = detail(turn.job + ":input", "玩家原文");
+      input.append(element("p", visibleReferences(turn.text), "trace-phrase"));
+      row.append(input);
+    }
     for (const call of turn.calls) {
-      const card = element("div", "", "trace-call");
+      const diagnostic = JSON.parse(call.diagnostic || "{}");
       const route = providerName(call.provider) ?? "旧记录";
-      const actualModel = call.model_id ?? "模型 ID 未记录";
-      const outcome = call.outcome === "ok" ? "已返回" : call.outcome === "error" ? "失败" : "请求未结束";
-      const details = [formatTime(call.stamp), outcome, call.http_status && "HTTP " + call.http_status,
+      const actualModel = call.model_id ?? call.profile;
+      const responseIssue = {401: "接入认证失败", 403: "接入权限不足", 429: "供应商限流", 504: "网关响应超时"};
+      const failure = diagnostic.failure === "timeout" ? "供应商响应超时"
+        : diagnostic.finish === "length" ? "回复被截断"
+        : responseIssue[call.http_status] ?? (call.http_status === 200 ? "回复无法读取"
+          : call.http_status ? "HTTP " + call.http_status : "连接失败");
+      const outcome = call.outcome === "ok" ? "已返回" : call.outcome === "error" ? failure : "调用中";
+      const card = detail(`${turn.job}:${call.role}`, [roleNames[call.role], actualModel, outcome].join(" · "));
+      const backgroundReason = {real_disabled: "当时未开启后台付费调用", mock_selected: "该后台档位选用了 Mock"};
+      const details = [formatTime(call.stamp), route, "档位 " + call.profile, call.http_status && "HTTP " + call.http_status,
+        backgroundReason[diagnostic.background_route],
+        diagnostic.prompt_bytes != null && `上下文 ${diagnostic.prompt_bytes.toLocaleString()} 字节`,
         call.input !== null && call.output !== null && `${call.input} 入 / ${call.output} 出 Token`,
         call.profile !== "mock" && call.cache != null && `输入缓存命中 ${call.cache} Token`,
         call.seconds !== null && `${call.seconds.toFixed(2)} 秒`].filter(Boolean);
-      card.append(element("strong", [roleNames[call.role], route, actualModel, "档位 " + call.profile].join(" · ")),
-        element("p", details.join(" · "), "muted"));
+      card.append(element("p", details.join(" · "), "muted"));
       if (call.reply) card.append(element("p", call.reply, "trace-phrase"));
       row.append(card);
     }
     return row;
   });
   if (!rows.length) rows.push(element("li", "这个存档还没有调用记录。", "muted"));
-  $("story-debug-list").dataset.world = save.world;
-  $("story-debug-list").replaceChildren(...rows);
+  const scroll = $("story-debug-scroll");
+  const position = list.dataset.world === save.world ? scroll.scrollTop : 0;
+  list.dataset.world = save.world;
+  list.replaceChildren(...rows);
+  scroll.scrollTop = position;
 }
 
 let draftKind = "";
@@ -3405,6 +3442,7 @@ click("save-settings", async () => {
   $("save-settings-feedback").hidden = true;
   $("save-settings-dialog").showModal();
 });
+$("trace-background-settings").addEventListener("click", () => $("save-settings").click());
 $("debug-toggle").addEventListener("click", () => toggleDebug($("story-debug").hidden));
 click("refresh-story-debug", loadTrace);
 click("advance", () => playTurn("advance", {minutes: 60}));
@@ -3700,9 +3738,11 @@ submit("illustration-form", async () => {
 });
 
 submit("model-form", async button => {
+  const inputLimit = $("model-input-limit");
   const draft = {
     ...modelConnection(), profile_id: $("profile-id").value.trim(),
     model_id: $("model-id").value.trim(), json_mode: $("json-mode").checked,
+    web_input_kib: inputLimit.value ? inputLimit.valueAsNumber : null,
   };
   const label = $("provider-label").value.trim();
   if (label) draft.provider_label = label;

@@ -762,6 +762,7 @@ class WebTests(TestCase):
         fails = FailingTransport()
         self.engine.models.adapter = fails
         self.engine.admin().assign_routes("trial", "real-route", self.created["version"], {"character": "ds-flash"})
+        self.engine.set_background("trial", {"character": "ds-flash", "world": "ds-flash"})
         replay = self.engine.store.load("local", "trial")
         due, _ = self.engine.autonomy_schedule(replay)
         self.assertEqual(self.engine.run_due(due), ["trial"])
@@ -769,6 +770,8 @@ class WebTests(TestCase):
         self.assertEqual(self.engine.run_due(later), ["trial"])
         self.assertEqual(fails.calls, 0)
         self.assertEqual(self.engine.models.usage()["api_calls"], 0)
+        for row in self.engine.models.trace("trial"):
+            self.assertEqual(json.loads(row["diagnostic"])["background_route"], "real_disabled")
         self.assertEqual([event["speaker"] for event in self.engine.status("trial")["history"]], ["世界", "林栗"])
 
     def test_background_routes_keep_their_gateways_and_limit_after_restart(self):
@@ -852,6 +855,32 @@ class WebTests(TestCase):
         self.assertEqual(failer.calls, 1)
         self.assertEqual(self.engine.status("trial"), ready)
         self.assertNotIn("synthetic-key", json.dumps(self.engine.models.public()))
+
+    def test_rp_context_target_allows_larger_input_within_model_profile_limit(self):
+        models = self.engine.models
+        profile = {"provider": "custom", "endpoint": "http://127.0.0.1:11011/v1",
+                   "profile_id": "local-test", "model_id": "test"}
+        models.save({**profile, "key": "synthetic-local-key"})
+        self.assertEqual(models.context_budget("local-test"), 16_128)
+        prompt = [{"role": "user", "content": "窗" * 5700}]
+        response = {"status": 200, "seconds": 0, "body": {"choices": [
+            {"message": {"content": "OK"}, "finish_reason": "stop"}]}}
+        with patch.object(models.adapter, "complete", return_value=response) as complete:
+            self.assertEqual(models.call("local-test", prompt, "long-rp", consent=True), "OK")
+            complete.assert_called_once()
+            models.save({**profile, "web_input_kib": 16})
+            with self.assertRaisesRegex(ValueError, "本地输入上限"):
+                models.call("local-test", prompt, "limited-rp", consent=True)
+            self.assertEqual(complete.call_count, 1)
+            models.save({**profile, "web_input_kib": 24})
+            self.assertEqual(models.call("local-test", prompt, "expanded-rp", consent=True), "OK")
+        resumed = Garden(Path.cwd(), self.folder, vault=models.vault)
+        configured = next(model for model in resumed.models.public()["models"] if model["id"] == "local-test")
+        self.assertEqual((configured["web_input_kib"], configured["default_input_bytes"]), (24, 32000))
+        with self.assertRaisesRegex(ValueError, "正整数"):
+            resumed.models.save({**profile, "web_input_kib": 0})
+        reset = resumed.models.save({**profile, "web_input_kib": None})
+        self.assertIsNone(next(model for model in reset["models"] if model["id"] == "local-test")["web_input_kib"])
 
     def test_local_context_limit_preserves_rp_and_records_no_model_call(self):
         models = self.engine.models
