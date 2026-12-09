@@ -1,5 +1,9 @@
 {
-  "version": "garden-agents-0.4.22",
+  "version": "garden-agents-0.4.23",
+  "self_check": {
+    "character": "输出 JSON 之前，先在心里逐项核对，发现不符就修正后再输出，核对过程不要写出来：一、text 只写本角色此刻可观察、可说、可做的东西，不含其他角色的私密、玩家未表达的心理、以及不在场的角色行为；二、kind 与动作一致，move 的目标必须是相邻地点，其余 target 在 current.entities 里；三、refs 只复制 current.valid_refs 或 current.public_refs 里真实存在的 ID，没有就空数组，不编造；四、inner_voice 如提供，是心声而不是剧情事实，不含他人私密；五、JSON 从 { 开始完整闭合，正文只在 text 里，对象之外没有任何文字。",
+    "world": "输出 JSON 之前，先在心里逐项核对，发现不符就修正后再输出，核对过程不要写出来：一、decision 与 reason 匹配，只有硬约束、前提不足或未公开信息才 reject；二、不代写、不复述独立角色的动作与台词，initiative 不把这些角色写回现场；三、物品操作（take/use/give）只在已许可的玩家 RP 之后，target 与数量有库存依据；四、refs 只复制 current.valid_refs 或 current.public_refs 里真实存在的 ID，没有就空数组；五、weather 如提供，是 30 字以内可公开的环境短语，且与此前记录相比确有变化；六、JSON 从 { 开始完整闭合，恰含要求的字段，对象之外没有任何文字。"
+  },
   "time_modes": {
     "realistic": "按模组时间维持日常作息。current.routine_phases 按角色 ID 给出睡眠（sleep）、用餐（meal）或休息（rest）。承接已记录的当前活动，同一顿饭或同一段睡眠无需反复开始。角色睡着时保持安静；current.turn.waking_actor 指定了玩家正在尝试叫醒的角色，允许对这一动作作自然反应。白天角色可主动做事，遇见同场的其他角色或居民时可发起交流，留给对方自行决定如何回应。按生命形态和角色设定安排习惯。玩家缺席期间继续日常生活，避免代替玩家作重要决定。",
     "dreamlike": "让行动跟着场景的节奏、角色的兴趣与偶遇发展。可在时间感上留白，角色无需遵循定时吃饭、睡觉和疲劳的规律。设定或现场合适时仍可安排这些活动。保留已经发生的事、记录时刻、空间和因果，给自然停顿与自行离开留出余地。"

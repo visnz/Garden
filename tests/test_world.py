@@ -61,6 +61,18 @@ class PromptTests(TestCase):
                 })
                 self.assertEqual(BOOK["style_atmosphere"] in system["content"], task == "open_world")
 
+    def test_open_tasks_carry_a_silent_self_check_section(self):
+        for task, role in (("open_character", "character"), ("open_world", "world")):
+            with self.subTest(task=task):
+                system, _ = build_messages(task)
+                self.assertIn("【输出前自检】\n" + BOOK["self_check"][role], system["content"])
+                self.assertIn("核对过程不要写出来", system["content"])
+        for task in ("summary", "world_ooc", "screen_rp"):
+            with self.subTest(task=task):
+                system, _ = build_messages(task)
+                self.assertNotIn("【输出前自检】", system["content"])
+        self.assertIn("## 输出前自检", documentation())
+
     def test_persona_anchor_returns_after_events_and_uses_nonhuman_contract(self):
         replay = Replay(fixture_definition())
         for i in range(7):

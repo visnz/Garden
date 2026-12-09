@@ -20,6 +20,8 @@ def build_messages(task, *, mod=None, actor=None, memory=None, current=None, sty
     time_mode = (mod or {}).get("time_mode")
     if time_mode in BOOK["time_modes"] and task in {"open_character", "open_world"}:
         system.append("【模组时间模式】\n" + BOOK["time_modes"][time_mode])
+    if task in {"open_character", "open_world"} and role in BOOK["self_check"]:
+        system.append("【输出前自检】\n" + BOOK["self_check"][role])
     if current and current.get("player"):
         system.append("【玩家角色资料】\n" + BOOK["player_profile"])
     if memory and memory.get("recalled_events"):
@@ -39,7 +41,8 @@ def build_messages(task, *, mod=None, actor=None, memory=None, current=None, sty
 
 def documentation():
     lines = [f"# Garden 完整 Agent Prompt · {BOOK['version']}", "", "## 全局规则", "", BOOK["global"]]
-    for section, key in (("Agent 职责", "roles"), ("任务与输出契约", "contracts"), ("模组时间模式", "time_modes")):
+    for section, key in (("Agent 职责", "roles"), ("任务与输出契约", "contracts"), ("模组时间模式", "time_modes"),
+                         ("输出前自检", "self_check")):
         lines.extend(["", f"## {section}"])
         for name, body in BOOK[key].items():
             lines.extend(["", f"### {name}", "", body])
