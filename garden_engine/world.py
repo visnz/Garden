@@ -13,7 +13,8 @@ from .definitions import aware_time, checksum, life_form, stable_name, starting_
 
 CHARACTER_ACTIONS = {"idle", "observe", "move", "interest", "relationship", "activity"}
 ITEM_ACTIONS = {"take", "use", "give"}
-WORLD_ACTIONS = {"idle", "observe", "local_event", "thread", "discover", "inform", "suggest_npc"} | ITEM_ACTIONS
+WORLD_ACTIONS = {"idle", "observe", "local_event", "thread", "discover", "inform", "suggest_npc",
+                 "new_location"} | ITEM_ACTIONS
 PROPOSAL = {"kind", "target", "detail", "refs", "visibility", "text"}
 PLAYER_RP_LIMIT = 1000
 TASK_ROUTES = {"character", "world", "summary"}
@@ -382,7 +383,7 @@ class Replay:
         evidence = {"detail": detail, "source": id_, "visibility": scope, "actor": actor}
         if kind in ITEM_ACTIONS:
             self.apply_item(kind, target, proposal["quantity"], public, entity, proposal.get("recipient"))
-        elif kind in {"discover", "suggest_npc", "introduce_npc"}:
+        elif kind in {"discover", "suggest_npc", "introduce_npc", "new_location"}:
             key = stable_name(detail)
             if not key or any(key in map(stable_name, [e["name"], *e["aliases"]]) for e in entities.values()):
                 raise ValueError("这个名称已有实体，应沿用稳定 ID")
@@ -392,6 +393,13 @@ class Replay:
             if kind == "discover":
                 entities[new_id] = {"id": new_id, "name": detail, "kind": "object", "aliases": [],
                                     "visibility": scope, "neighbors": []}
+            elif kind == "new_location":
+                if not public or len(detail) > 60 or entity["kind"] != "location" \
+                        or entity["visibility"] != "public":
+                    raise ValueError("新地点需要公开，名称不超过 60 字，并毗邻一个已公开地点")
+                entities[new_id] = {"id": new_id, "name": detail, "kind": "location", "aliases": [],
+                                    "visibility": "public", "neighbors": [target]}
+                entity["neighbors"] = [*entity.get("neighbors", []), new_id]
             else:
                 if not public or len(detail) > 60 or (target is not None and entity["kind"] != "location"):
                     raise ValueError("剧情 NPC 需要可公开的姓名和已知地点，地点未知时可留空")

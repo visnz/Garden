@@ -16,7 +16,7 @@ SOURCE_TAGS = (("auto-", "【自主推进】"), ("advance-", "【手动推进】
                ("scene-", "【场景收尾】"), ("routine-", "【作息】"), ("travel-", "【移动】"))
 
 ITEM_KINDS = {"take": "拾取", "use": "使用", "give": "赠送"}
-WORLD_KINDS = {"local_event": "场景", "thread": "线索推进", "discover": "新物品",
+WORLD_KINDS = {"local_event": "场景", "thread": "线索推进", "discover": "新物品", "new_location": "新场景",
                "inform": "转述", "suggest_npc": "新人物建议", "introduce_npc": "新人物登记"}
 LIFECYCLE_NAMES = {"sleeping": "存档休眠", "active": "存档唤醒", "archived": "存档归档"}
 

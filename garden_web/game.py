@@ -68,6 +68,8 @@ DEFAULT_DISPLAY_TIMEZONE = "Asia/Shanghai"
 SIGN_REPAIRED = "玛丽换好了招牌的挂绳"
 SIGN_REHUNG = "玛丽把招牌挂回面包房，照常开门"
 SCENE_IDLE = timedelta(minutes=10)
+MAP_RECENT_WINDOW = 80
+MOVE_CUE = re.compile(r"移动|前往|走进|走到|来到|过去|去|回|赶|逛|溜")
 CHARACTER_ROLES = ("character", "support")
 WAKE_CHARACTER = re.compile(r"(?:不想|不要|没有|避免|别|没|不)?(?:叫醒|唤醒|喊醒|摇醒|推醒)")
 
@@ -784,14 +786,15 @@ class Garden:
         excerpts = [mod["opening"]["text"]]
         for event in role_view(replay, "player", public_only=True, limit=max(1, len(replay.events))):
             if event["actor"] == "player":
-                if event.get("target") in locations:
+                target_entity = replay.state["entities"].get(event.get("target") or "")
+                if target_entity and target_entity["kind"] == "location":
                     known.add(event["target"])
                     visited.add(event["target"])
                 continue
             excerpts.append(event["text"])
             if event["kind"] in {"move", *ITEM_ACTIONS}:
                 known.add(event["target"])
-            elif event["kind"] == "discover":
+            elif event["kind"] in {"discover", "new_location"}:
                 known.add("entity_" + checksum(stable_name(event["detail"]))[:20])
         if pattern:
             for excerpt in excerpts:
@@ -814,10 +817,31 @@ class Garden:
 
     def known_places(self, replay, entities):
         mod = replay.locked["mod"]
-        known = {id_: entity for id_, entity in entities.items() if entity["kind"] == "location"}
+        all_known = {id_: entity for id_, entity in entities.items() if entity["kind"] == "location"}
         locations = {loc["id"]: loc for loc in mod.get("locations", [])}
         positions = replay.state["position"]
         routes = replay.state["entities"].get(positions.get("player"), {}).get("neighbors", [])
+        start = replay.locked["player"].get("initial_location_id") or mod["opening"].get("location_id")
+        spine = {positions.get("player"), start, mod["opening"].get("location_id")}
+        chain = start
+        while chain in locations:
+            chain = locations[chain].get("parent_id")
+            spine.add(chain)
+        spine.discard(None)
+        history = role_view(replay, "player", public_only=True, limit=max(1, len(replay.events)))
+        if len(history) <= MAP_RECENT_WINDOW:
+            known = all_known
+        else:
+            recent = set()
+            labels = {id_: [entity["name"], *entity["aliases"]] for id_, entity in all_known.items()}
+            for event in history[-MAP_RECENT_WINDOW:]:
+                if event.get("target") in all_known:
+                    recent.add(event["target"])
+                text = event.get("text") or ""
+                for id_, names in labels.items():
+                    if id_ not in recent and any(len(name) >= 2 and name in text for name in names):
+                        recent.add(id_)
+            known = {id_: entity for id_, entity in all_known.items() if id_ in spine or id_ in recent}
         places = []
         for id_, entity in known.items():
             location = locations.get(id_, {})
@@ -831,7 +855,7 @@ class Garden:
                 links.append({"to": target, "kind": types.get(target, "pocket" if legacy_pocket else "walk")})
             occupants = [{"id": actor, "name": entities[actor]["name"]} for actor, site in positions.items()
                          if site == id_ and actor in entities]
-            places.append({"id": id_, "name": entity["name"], "parent": known.get(location.get("parent_id"), {}).get("name"),
+            places.append({"id": id_, "name": entity["name"], "parent": all_known.get(location.get("parent_id"), {}).get("name"),
                            "adjacent": [known[edge["to"]]["name"] for edge in links], "links": links,
                            "current": positions.get("player") == id_, "reachable": id_ in routes,
                            "present": [person["name"] for person in occupants], "occupants": occupants})
@@ -1373,6 +1397,25 @@ class Garden:
                     and type(initiative["text"]) is str and type(proposal["text"]) is str
                     and stable_name(initiative["text"]) == stable_name(proposal["text"])):
                 initiative = None
+            new_place = None
+            if initiative is not None and initiative.get("kind") == "new_location":
+                place_key = stable_name(initiative.get("detail") or "")
+                candidate = "entity_" + checksum(place_key)[:20] if place_key else None
+                anchor = initiative.get("target")
+                anchor_entity = pending.state["entities"].get(anchor) if type(anchor) is str else None
+                collision = place_key and any(place_key in map(stable_name, [e["name"], *e["aliases"]])
+                                              for e in pending.state["entities"].values())
+                if (not place_key or collision or candidate in pending.state["entities"]
+                        or initiative["visibility"] != "public" or not anchor_entity
+                        or anchor_entity["kind"] != "location" or anchor_entity["visibility"] != "public"):
+                    self.diagnostics.write("turn", "world_validation", "skipped", world=world, job=job,
+                                           validation="new_location")
+                    initiative = None
+                elif (kind == "rp" and verdict["decision"] == "allow" and player_move is None
+                      and anchor == origin and place_key in stable_name(scene_text)
+                      and MOVE_CUE.search(scene_text)):
+                    new_place = candidate
+                    player_move = new_place
             item_action = initiative is not None and initiative.get("kind") in ("take", "use", "give")
             if item_action and (kind != "rp" or verdict["decision"] != "allow"):
                 raise ValueError("物品变更必须来自已许可的玩家 RP")
@@ -1383,6 +1426,9 @@ class Garden:
                     raise ValueError("世界选择的物品与 @ 指代不符，请确认后重试。")
                 if initiative["kind"] == "give" and people and initiative.get("recipient") not in people:
                     raise ValueError("世界选择的收件人与 @ 指代不符，请确认后重试。")
+            if new_place:
+                # The destination is registered by this verdict; commit it before the player's move.
+                entries.append((key + "-world", {"op": "propose", "actor": "world", "proposal": initiative}))
             if kind == "rp":
                 anchor_event = next(event for command, event in entries if command == key + "-time")
                 anchor_event["rp_timing"] = {
@@ -1401,7 +1447,7 @@ class Garden:
                 entries.append((key + "-character", {"op": "propose", "actor": actor, "proposal": proposal}))
                 if support_proposal:
                     entries.append((key + "-support", {"op": "propose", "actor": support, "proposal": support_proposal}))
-            if initiative is not None and not item_action:
+            if initiative is not None and not item_action and not new_place:
                 entries.append((key + "-world", {"op": "propose", "actor": "world", "proposal": initiative}))
             try:
                 records = self.commit_turn(world, job, version, entries, queued=queued, current=current)

@@ -17,7 +17,7 @@ from PIL import Image
 
 from garden_engine.backup import pack_save
 from garden_engine.context import build_context, role_view
-from garden_engine.definitions import aware_time
+from garden_engine.definitions import aware_time, checksum, stable_name
 from garden_engine.store import NotFound
 from garden_eval.emergent import ACTOR, fixture_definition
 from garden_eval.templates import load_template
@@ -1052,6 +1052,84 @@ class WebTests(TestCase):
         ambient_rounds = {row["command"].split("-request")[0] for row in replay.events
                           if row["event"]["op"] == "narrator"}
         self.assertEqual(len(ambient_rounds), 2)
+
+    def test_world_registers_new_location_and_player_moves_there_in_one_turn(self):
+        engine = self.engine
+        store_id = "entity_" + checksum(stable_name("便利店"))[:20]
+
+        def with_store(messages):
+            if "任务与输出契约 · open_world" not in messages[0]["content"]:
+                return mock_story(messages)
+            initiative = {"kind": "new_location", "target": "home", "detail": "便利店",
+                          "refs": [], "visibility": "public",
+                          "text": "街角的便利店亮着灯，自动门在青栗面前滑开。"}
+            return {"status": 200, "seconds": 0, "body": {"choices": [{"message": {"content": json.dumps(
+                {"decision": "allow", "reason": "顺路抵达", "initiative": initiative}, ensure_ascii=False)},
+                "finish_reason": "stop"}]}}
+
+        self.engine.models.mock.responder = with_store
+        played = engine.turn("trial", "rp", "store-visit", self.created["version"], text="青栗走到便利店。")
+        replay = engine.store.load("local", "trial")
+        place = replay.state["entities"][store_id]
+        self.assertEqual((place["kind"], place["name"], place["neighbors"]), ("location", "便利店", ["home"]))
+        self.assertIn(store_id, replay.state["entities"]["home"]["neighbors"])
+        rp = replay.commands["turn-store-visit-rp"]["event"]
+        self.assertEqual(rp["move_to"], store_id)
+        self.assertEqual(replay.state["position"]["player"], store_id)
+        catalog = engine.directory("trial")
+        current = next(place for place in catalog["places"] if place["current"])
+        self.assertEqual(current["name"], "便利店")
+        script = engine.screenplay("trial")
+        self.assertIn("【新场景·便利店】", script)
+        archive, _ = pack_save(engine.store, "local", "trial")
+        restored = Garden(Path.cwd(), self.folder / "store-copy", vault=SimulatedVault())
+        restored.admin().restore("store-copy", archive)
+        replayed = restored.store.load("local", "store-copy")
+        self.assertEqual(replayed.state["entities"][store_id]["neighbors"], ["home"])
+        self.assertEqual(replayed.state["position"]["player"], store_id)
+        self.assertIn("【新场景·便利店】", restored.screenplay("store-copy"))
+
+    def test_world_new_location_with_duplicate_or_invalid_anchor_is_dropped(self):
+        engine = self.engine
+
+        def duplicate(messages):
+            if "任务与输出契约 · open_world" not in messages[0]["content"]:
+                return mock_story(messages)
+            initiative = {"kind": "new_location", "target": "home", "detail": "风铃面包房",
+                          "refs": [], "visibility": "public", "text": "又是一家面包房。"}
+            return {"status": 200, "seconds": 0, "body": {"choices": [{"message": {"content": json.dumps(
+                {"decision": "allow", "reason": "日常", "initiative": initiative}, ensure_ascii=False)},
+                "finish_reason": "stop"}]}}
+
+        self.engine.models.mock.responder = duplicate
+        played = engine.turn("trial", "rp", "store-dup", self.created["version"], text="青栗在窗下张望。")
+        self.assertIn("observe", [e["kind"] for e in played["history"]])
+        replay = engine.store.load("local", "trial")
+        self.assertNotIn("entity_" + checksum(stable_name("风铃面包房"))[:20], replay.state["entities"])
+        self.assertEqual(replay.state["entities"]["home"]["neighbors"], ["bakery"])
+        skipped = [row for row in engine.server_log()["entries"]
+                   if row["fields"].get("validation") == "new_location" and row["fields"].get("job") == "store-dup"]
+        self.assertEqual(len(skipped), 1)
+
+    def test_map_fades_unvisited_places_but_keeps_spine_and_reappears_on_mention(self):
+        engine = self.engine
+        places = lambda: {place["id"] for place in engine.directory("trial")["places"]}
+        initial = places()
+        self.assertEqual(initial, {"home", "town"})
+        self.assertNotIn("bakery", initial)
+        engine.store.apply("local", "trial", "bakery-sign", self.created["version"],
+                           event("world", text="街那头的风铃面包房挂出了新的木招牌。"))
+        self.assertIn("bakery", places())
+        fillers = [(f"filler-{index}", {"op": "player_rp", "text": f"青栗擦了擦窗台 {index}。"})
+                   for index in range(85)]
+        engine.store.apply_batch("local", "trial", engine.status("trial")["version"], fillers)
+        self.assertEqual(places(), {"home", "town"})
+        replay = engine.store.load("local", "trial")
+        self.assertIn("bakery", replay.state["entities"])
+        self.assertIn("bakery", {e["id"] for e in engine.directory("trial")["entities"]})
+        engine.store.apply("local", "trial", "remention", engine.status("trial")["version"],
+                           event("world", text="风铃面包房的灯又亮起来了。"))
+        self.assertIn("bakery", places())
 
     def test_model_without_prices_and_key_cannot_follow_endpoint(self):
         self.engine.models.save({"provider": "custom", "endpoint": "http://127.0.0.1:11011/v1",
