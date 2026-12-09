@@ -969,6 +969,37 @@ class WebTests(TestCase):
         self.assertEqual([row for row in self.engine.server_log()["entries"]
                           if row["action"] == "prompt_review"], [])
 
+    def test_screenplay_export_marks_scenes_items_and_backstage(self):
+        engine = self.engine
+        played = engine.turn("trial", "rp", "script-take", self.created["version"],
+                             text="青栗拿起一份蜂蜜甜甜圈。")
+        version = played["version"]
+        engine.store.apply("local", "trial", "linli-secret", version,
+                           event("linli", kind="observe", target="home", detail="藏起的信",
+                                 text="林栗悄悄把一封信压进抽屉。", scope="actor"))
+        engine.store.apply("local", "trial", "world-undercurrent", version + 1,
+                           event("world", kind="thread", target="home", detail="面包房的旧账",
+                                 text="柜台抽屉里还有一本没翻开的旧账。", scope="world"))
+        public = engine.screenplay("trial")
+        self.assertTrue(public.startswith("# 风铃小镇"), public[:80])
+        self.assertIn("· 剧本导出", public.splitlines()[0])
+        self.assertIn("公开剧本", public)
+        self.assertIn("**青栗**：青栗拿起一份蜂蜜甜甜圈。", public)
+        self.assertIn("【物品·拾取 ×1】", public)
+        self.assertNotIn("藏起的信", public)
+        self.assertNotIn("旧账", public)
+        self.assertNotIn("私下", public)
+        full = engine.screenplay("trial", omniscient=True)
+        self.assertIn("全知", full)
+        self.assertIn("**林栗（私下）**：林栗悄悄把一封信压进抽屉。", full)
+        self.assertIn("【世界暗线·面包房的旧账】", full)
+        archive, _ = pack_save(engine.store, "local", "trial")
+        restored = Garden(Path.cwd(), self.folder / "screenplay-copy", vault=SimulatedVault())
+        restored.admin().restore("script-copy", archive)
+        replayed = restored.screenplay("script-copy")
+        self.assertIn("【物品·拾取 ×1】", replayed)
+        self.assertIn("**青栗**：青栗拿起一份蜂蜜甜甜圈。", replayed)
+
     def test_model_without_prices_and_key_cannot_follow_endpoint(self):
         self.engine.models.save({"provider": "custom", "endpoint": "http://127.0.0.1:11011/v1",
                                  "profile_id": "local-test", "model_id": "test", "key": "synthetic-one"})
@@ -1772,6 +1803,18 @@ class GuestHTTPTests(TestCase):
         for _ in range(5):
             self.assertEqual(self.request("/api/login", {"password": "guessed wrong password"})[0], 401)
         self.assertEqual(self.request("/api/login", {"password": "guessed wrong password"})[0], 429)
+
+    def test_screenplay_download_requires_owner_and_marks_visibility(self):
+        self.assertEqual(self.request("/api/screenplay?world=trial")[0], 401)
+        cookie = self.owner_cookie()
+        status, body, _ = self.request("/api/screenplay?world=trial", cookie=cookie, raw=True)
+        self.assertEqual(status, 200)
+        public = body.decode("utf-8")
+        self.assertIn("剧本导出", public)
+        self.assertIn("公开剧本", public)
+        status, body, _ = self.request("/api/screenplay?full=1&world=trial", cookie=cookie, raw=True)
+        self.assertEqual(status, 200)
+        self.assertIn("全知", body.decode("utf-8"))
 
     def test_owner_session_survives_restart_and_can_expire_or_log_out(self):
         cookie = self.owner_cookie()

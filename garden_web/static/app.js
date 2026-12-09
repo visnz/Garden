@@ -423,6 +423,10 @@ function renderStory(scroll = "preserve") {
   updateClock();
   $("export").href = "/api/export?world=" + encodeURIComponent(save.world);
   $("export").setAttribute("title", "备份包含仅管理员可读的私有资料");
+  $("screenplay").href = "/api/screenplay?world=" + encodeURIComponent(save.world);
+  $("screenplay").setAttribute("title", "公开视角的 Markdown 剧本：对话、旁白、场景转换与物品变动");
+  $("screenplay-full").href = "/api/screenplay?full=1&world=" + encodeURIComponent(save.world);
+  $("screenplay-full").setAttribute("title", "另含角色私下反应、世界暗线和后台调度标记");
   for (const view of ["featured", "history"]) {
     const tab = $(view + "-tab");
     tab.classList.toggle("active", state.view === view);

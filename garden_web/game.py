@@ -27,6 +27,7 @@ from .diagnostics import ServerLog, model_json
 from .images import Illustrations
 from .queue import MIN_TURN_GAP_SECONDS, SupersededRP, TurnQueue, attempt_id
 from .runtime import Models, atomic_text, utc
+from .screenplay import render_screenplay
 
 
 OWNER = "local"
@@ -733,6 +734,10 @@ class Garden:
         replay = self.store.load(OWNER, world)
         records, older = self.public_records(replay, before)
         return {"history": records, "older": older, "call_marks": self.story_call_marks(world, replay, records)}
+
+    def screenplay(self, world, omniscient=False):
+        replay = self.store.load(OWNER, world)
+        return render_screenplay(replay, world, omniscient=omniscient, exported_at=utc().isoformat())
 
     def worlds(self):
         return [{k: status[k] for k in ("world", "name", "lifecycle")}

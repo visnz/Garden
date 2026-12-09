@@ -32,7 +32,7 @@ PACKAGE = Path(__file__).resolve().parent
 ASSETS = {"/": ("index.html", "text/html"), "/style.css": ("style.css", "text/css"),
           "/app.js": ("app.js", "text/javascript"), "/message.mjs": ("message.mjs", "text/javascript")}
 MAX_BODY = LIMIT * 4 // 3 + 16384
-LOG_READS = {"init", "history", "export", "draft", "models"}
+LOG_READS = {"init", "history", "export", "screenplay", "draft", "models"}
 LOG_POLLING = {"save", "trace", "directory", "reactions", "guest"}
 CATALOG_WRITES = {"personas", "persona-delete", "character-cards", "character-copy", "character-delete",
                   "character-import", "character-export", "modules", "module-copy", "module-delete",
@@ -396,6 +396,12 @@ class Handler(BaseHTTPRequestHandler):
             validate_scope(OWNER, world)
             data, _ = pack_save(garden.store, OWNER, world)
             self.send(200, data, "application/zip", download=world + ".garden.zip")
+            return None
+        if path == "/api/screenplay":
+            validate_scope(OWNER, world)
+            text = garden.screenplay(world, omniscient=query.get("full") == "1")
+            self.send(200, text.encode("utf-8"), "text/markdown; charset=utf-8",
+                      download=world + ".screenplay.md")
             return None
         raise NotFound()
 
