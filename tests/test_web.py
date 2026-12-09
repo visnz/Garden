@@ -1,6 +1,7 @@
 import base64
 import json
 import os
+import sys
 from datetime import timedelta
 from http.client import HTTPConnection
 from io import BytesIO
@@ -24,7 +25,7 @@ from garden_eval.templates import load_template
 from garden_web.__main__ import LocalServer
 from garden_web.access import INVITE_SECONDS, SESSION_SECONDS
 from garden_web.game import Garden, mock_story
-from garden_web.runtime import KeyVault
+from garden_web.runtime import KeyVault, LinuxKeyVault
 
 from test_p0 import temporary_fixture
 from test_world import event
@@ -1538,6 +1539,32 @@ class WebTests(TestCase):
         self.assertNotIn("synthetic-dpapi-value", path.read_text(encoding="utf-8"))
         self.assertEqual(KeyVault(path).bound_key("test", "https://example.invalid"), "synthetic-dpapi-value")
         self.assertEqual(KeyVault(path).bound_key("test", "https://elsewhere.invalid"), "")
+
+    @skipUnless(sys.platform == "linux", "Linux file permissions")
+    def test_linux_credential_roundtrip_and_private_storage(self):
+        garden = Garden(Path.cwd(), self.folder)
+        endpoint = "https://example.invalid/v1"
+        secret = "synthetic-linux-key"
+        safe = garden.models.save({"provider": "custom", "endpoint": endpoint,
+                                   "profile_id": "linux-test", "model_id": "demo", "key": secret})
+        self.assertTrue(safe["providers"]["custom"]["has_key"])
+        self.assertNotIn(secret, json.dumps(safe))
+        self.assertNotIn(secret, garden.models.file.read_text(encoding="utf-8"))
+        vault = garden.models.vault
+        self.assertIsInstance(vault, LinuxKeyVault)
+        self.assertEqual(vault.path.stat().st_mode & 0o777, 0o600)
+        restarted = Garden(Path.cwd(), self.folder)
+        self.assertEqual(restarted.models.connection_key("custom", endpoint), secret)
+        self.assertEqual(vault.bound_key("custom", "https://other.invalid/v1"), "")
+        vault.path.chmod(0o644)
+        with self.assertRaises(ValueError):
+            vault.bound_key("custom", endpoint)
+        vault.path.chmod(0o600)
+        link = self.folder / "symlink-vault.json"
+        link.symlink_to(vault.path)
+        with self.assertRaises(OSError):
+            LinuxKeyVault(link).put("custom", endpoint, "another-synthetic-key")
+        self.assertEqual(vault.bound_key("custom", endpoint), secret)
 
 
 class GuestHTTPTests(TestCase):

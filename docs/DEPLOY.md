@@ -63,7 +63,7 @@ WantedBy=multi-user.target
 
 1. 云主机装好 Python 与项目依赖，克隆仓库。
 2. **先在本机或终端设置主人密码**：`python -m garden_web --data /srv/garden/data --set-owner-password`。
-3. 配置 `.env`（API Key 等秘密）并确认它不被提交、不被 Web 路由暴露。
+3. 以单独的非 root 服务用户运行，私有数据目录设置为 `0700`。通过主人登录后的模型接入页面保存 API Key。Linux 将 Key 以明文保存在数据目录下的 `credentials.linux.json`，文件为 `0600` 并与供应商 Base URL 绑定。数据目录和私有凭据备份均需限制访问；完整备份应加密。单存档导出不含凭据。
 4. 按上文启动服务与 Caddy。
 5. 验证：
    - `curl http://127.0.0.1:8765/health`（云主机上）返回 ready。
