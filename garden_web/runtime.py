@@ -18,6 +18,7 @@ from garden_eval.profiles import PROFILE_ID, check_endpoint, load_profiles, vali
 from garden_eval.runner import MockProvider, check_call, unpack
 
 from .diagnostics import response_metadata
+from .screening import review_incoming, review_outgoing
 
 
 def utc():
@@ -205,7 +206,8 @@ class Models:
                 except (ValueError, OSError):
                     has_key = False
                 providers[id_] = {"endpoint": endpoint, "region": value["region"], "has_key": has_key,
-                                  "label": value.get("label")}
+                                  "label": value.get("label"),
+                                  "prompt_review": bool(value.get("prompt_review"))}
             return {"providers": providers,
                     "models": [{"id": key, "provider": model["provider"], "model_id": model["model_id"],
                                 "json_mode": "json_object" in model["capabilities"],
@@ -250,6 +252,11 @@ class Models:
             if type(label) is not str:
                 raise ValueError("请填写有效的接入名称")
             config["providers"][provider_id]["label"] = label.strip()
+        if type(obj.get("prompt_review")) is bool:
+            if obj["prompt_review"]:
+                config["providers"][provider_id]["prompt_review"] = True
+            else:
+                config["providers"][provider_id].pop("prompt_review", None)
         matching = original and original["model_id"] == model_id and old.get("base_url") == endpoint
         if matching:
             model = {**original}
@@ -373,6 +380,18 @@ class Models:
         with self.lock:
             return min(PROMPT_TARGET_BYTES, input_budget(self.config["models"][profile], output))
 
+    def review(self, job, profile, model, findings):
+        if self.diagnostics is None or not findings:
+            return
+        world, turn_job, role = job.split(":", 2) if job.count(":") == 2 else (None, job, None)
+        for finding in findings:
+            try:
+                self.diagnostics.write("model", "prompt_review", "flagged", world=world, job=turn_job,
+                                       role=role, profile=profile, model_id=model.get("model_id"), **finding)
+            except (TypeError, ValueError):
+                # Screening must never break an otherwise valid call.
+                pass
+
     def connection_key(self, provider_id, endpoint, key=""):
         key = key or self.vault.bound_key(provider_id, endpoint)
         if not key:
@@ -434,6 +453,8 @@ class Models:
                            (stamp, job, profile, "0", "mock" if is_mock else model["provider"],
                             "Mock" if is_mock else model["model_id"], encode(diagnostic), background_world))
         try:
+            if not is_mock and provider.get("prompt_review"):
+                self.review(job, profile, model, review_outgoing(conversation))
             transport = self.mock if is_mock else self.adapter
             raw = transport.complete(provider, key, body, model.get("timeout_seconds", 30))
             result = unpack(raw)
@@ -444,6 +465,8 @@ class Models:
             result = unpack(raw)
         usage = result["usage"]
         status = result["status"]
+        if not is_mock and provider.get("prompt_review"):
+            self.review(job, profile, model, review_incoming(result.get("content")))
         diagnostic.update(response_metadata(result, structured))
         if raw.get("error_code") == "timeout":
             diagnostic["failure"] = "timeout"

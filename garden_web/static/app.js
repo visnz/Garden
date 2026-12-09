@@ -1739,6 +1739,7 @@ function showProvider(profileId) {
   $("provider-label").required = !provider;
   $("provider-label").value = settings?.label ?? "";
   $("endpoint").value = settings?.endpoint ?? "";
+  $("prompt-review").checked = settings?.prompt_review ?? false;
   $("key").value = "";
   const picker = $("provider-profile");
   picker.replaceChildren(...profiles.map(item => new Option(`${item.model_id} (${item.id})`, item.id)),
@@ -1826,8 +1827,13 @@ let serverLogLoading = false;
 const serverLogActions = {start: "服务启动", stop: "服务停止", character: "角色模型", world: "世界模型",
   support: "同场角色模型", check: "连接测试", rp: "玩家回合", advance: "手动推进", scene: "场景收尾", auto: "自主推进",
   character_validation: "角色校验", world_validation: "世界校验", queued_rp: "队列处理",
-  context_limit: "上下文超限", background_call: "后台调用"};
-const serverLogResults = {ok: "完成", error: "失败", running: "调用中", committed: "已入档", rejected: "已拒绝", skipped: "已跳过"};
+  context_limit: "上下文超限", background_call: "后台调用", prompt_review: "提示词审查"};
+const serverLogResults = {ok: "完成", error: "失败", running: "调用中", committed: "已入档", rejected: "已拒绝", skipped: "已跳过",
+  flagged: "命中注入特征"};
+const serverLogFieldValues = {direction: {out: "发往网关", in: "模型返回"},
+  pattern: {instruction_override: "覆盖指令", role_hijack: "冒充系统角色", prompt_extraction: "套取提示词",
+    credential_material: "夹带凭据", command_execution: "要求执行命令", credential_request: "索取凭据",
+    unsolicited_link: "陌生链接"}};
 const serverLogFields = {world: "存档", job: "回合 ID", role: "调用阶段", profile: "档位", provider: "供应商", model_id: "模型",
   http_status: "HTTP", seconds: "耗时（秒）", prompt_bytes: "请求上下文（字节）", structured: "程序要求 JSON",
   input_budget_bytes: "本地输入上限（字节）",
@@ -1835,7 +1841,8 @@ const serverLogFields = {world: "存档", job: "回合 ID", role: "调用阶段"
   json: "JSON", normalized: "整理过格式", fields: "识别字段", extra_fields: "其他字段数",
   line: "错误行", column: "错误列", problem: "解析提示", validation: "校验", exception: "错误类型",
   input: "输入 Token", output: "输出 Token", cache: "缓存 Token", reasoning: "推理 Token",
-  automated: "自动执行", version: "存档版本", event_count: "提交事件数", pid: "进程", port: "端口"};
+  automated: "自动执行", version: "存档版本", event_count: "提交事件数", pid: "进程", port: "端口",
+  direction: "审查方向", pattern: "注入特征", message_index: "消息序号", author_role: "消息角色"};
 
 async function loadServerLog() {
   if (serverLogLoading) return;
@@ -1862,7 +1869,8 @@ async function loadServerLog() {
         const value = entry.fields[key];
         if (value == null) continue;
         const display = typeof value === "boolean" ? (value ? "是" : "否")
-          : Array.isArray(value) ? (value.join("、") || "—") : String(value);
+          : Array.isArray(value) ? (value.join("、") || "—")
+          : String(serverLogFieldValues[key]?.[value] ?? value);
         fields.append(element("dt", name), element("dd", display));
       }
       details.append(fields);
@@ -3742,6 +3750,7 @@ submit("model-form", async button => {
   const draft = {
     ...modelConnection(), profile_id: $("profile-id").value.trim(),
     model_id: $("model-id").value.trim(), json_mode: $("json-mode").checked,
+    prompt_review: $("prompt-review").checked,
     web_input_kib: inputLimit.value ? inputLimit.valueAsNumber : null,
   };
   const label = $("provider-label").value.trim();

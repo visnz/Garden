@@ -61,9 +61,12 @@ def validate_profiles(config, *, require_prices=True):
     if not isinstance(providers, dict) or not isinstance(models, dict) or not providers or not models:
         raise ValueError("至少配置一个供应商和模型")
     for name, profile in providers.items():
-        keys = {"base_url", "region", "api_key_env", "models_path", "options", "output_limit_field", "label"}
+        keys = {"base_url", "region", "api_key_env", "models_path", "options", "output_limit_field", "label",
+                "prompt_review"}
         if not PROFILE_ID.fullmatch(name) or not isinstance(profile, dict) or profile.keys() - keys:
             raise ValueError("供应商 ID 或配置字段不符合契约")
+        if "prompt_review" in profile and type(profile["prompt_review"]) is not bool:
+            raise ValueError("提示词审查开关需要是布尔值")
         if any(not isinstance(profile.get(k), str) or not profile[k] for k in ("base_url", "region", "api_key_env")):
             raise ValueError(f"{name} 缺少地址、地域或密钥环境变量名")
         check_endpoint(profile["base_url"])
