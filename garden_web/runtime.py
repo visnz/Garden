@@ -81,7 +81,7 @@ def failure_detail(raw, result, key):
     detail = " ".join(redact(error, [key]).split())[:280] if isinstance(error, str) else ""
     code = " ".join(redact(code, [key]).split())[:80] if isinstance(code, str) else ""
     if status is None:
-        message = "无法连接供应商，或供应商返回了无效响应"
+        message = "等待供应商回复超时" if raw.get("error_code") == "timeout" else "无法连接供应商，或供应商返回了无效响应"
     elif not 200 <= status < 300:
         message = f"HTTP {status} · {HTTP_HINTS.get(status, '供应商拒绝请求')}"
     elif result.get("finish_reason") == "length":
@@ -153,7 +153,7 @@ class KeyVault:
 
 
 class Models:
-    def __init__(self, root, config_path, mock_responder, *, vault=None, adapter=None):
+    def __init__(self, root, config_path, mock_responder, *, vault=None, adapter=None, diagnostics=None):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.file = self.root / "model_config.json"
@@ -161,6 +161,7 @@ class Models:
         self.lock = RLock()
         self.mock = MockProvider(mock_responder)
         self.adapter = adapter or OpenAICompatibleProvider()
+        self.diagnostics = diagnostics
         self.db = self.root / "usage.sqlite3"
         self.settings = json.loads(self.file.read_text(encoding="utf-8")) if self.file.is_file() else {}
         self.config = self.settings.get("profiles") or load_profiles(config_path)
@@ -380,8 +381,17 @@ class Models:
                 if (automated and background is None) or (not automated and not consent):
                     raise ValueError("真实模型需要手动确认或已启用的存档后台授权")
                 provider, model, key = connection or self.connection(self.config, profile)
-                if prompt_bytes > input_budget(model, output):
-                    raise ValueError("本轮上下文超过模型限额")
+                budget = input_budget(model, output)
+                if prompt_bytes > budget:
+                    world, turn_job, role = job.split(":", 2) if job.count(":") == 2 else (None, job, None)
+                    if self.diagnostics is not None:
+                        self.diagnostics.write("model", "context_limit", "error", profile=profile,
+                                               job=turn_job, world=world, role=role,
+                                               model_id=model["model_id"], prompt_bytes=prompt_bytes,
+                                               input_budget_bytes=budget)
+                    label = {"character": "角色", "world": "世界", "support": "同场角色"}.get(role)
+                    context = f"{label}档位 {profile} · " if label else f"{profile} · "
+                    raise ValueError(context + "本轮上下文超过 Garden 的本地输入上限")
                 body = chat_body(provider, model, conversation, structured, output)
             diagnostic = {"prompt_bytes": prompt_bytes, "structured": structured,
                           "json_mode": "response_format" in body, "automated": automated,
@@ -410,6 +420,8 @@ class Models:
             result = unpack(raw)
         except (OSError, ValueError, TypeError) as exc:
             raw = {"status": None, "seconds": 0, "error": str(exc)}
+            if isinstance(exc, TimeoutError):
+                raw["error_code"] = "timeout"
             result = unpack(raw)
         usage = result["usage"]
         status = result["status"]

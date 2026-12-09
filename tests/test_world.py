@@ -12,7 +12,7 @@ from garden_engine.definitions import definition
 from garden_engine.prompts import BOOK, build_messages, documentation
 from garden_engine.references import resolve_references
 from garden_engine.store import NotFound, WorldStore
-from garden_engine.world import Replay, resolve_entity
+from garden_engine.world import Replay, replay_records, resolve_entity
 from garden_eval.__main__ import new_metadata
 from garden_eval.api import chat_body, encode
 from garden_eval.emergent import ACTOR, OPEN, examine_character, examine_world, fixture_definition
@@ -49,7 +49,7 @@ class PromptTests(TestCase):
             with self.subTest(task=task):
                 system, user = build_messages(task, mod={"hard": ["A"]}, actor={"name": "B"},
                                               memory={"events": ["C"]}, current={"clock": "D"}, style="自定义文学文风")
-                self.assertIn(BOOK["global"], system["content"])
+                self.assertEqual(BOOK["global"] in system["content"], task != "character_draft")
                 self.assertIn(BOOK["contracts"][task], documentation())
                 self.assertEqual(set(json.loads(user["content"])), {"actor", "mod", "memory", "current"})
                 self.assertEqual("自定义文学文风" in system["content"], task in {
@@ -135,16 +135,72 @@ class PromptTests(TestCase):
             replay.append(f"near-{index}", index + 1, {"op": "player_rp", "text": f"玩家数了窗台的物品 {index}。"})
         query = ("rp", "玩家问起玛丽姐。")
         first = build_context(replay, "open_character", actor=ACTOR, scene_input=query)
-        dropped = build_context(replay, "open_character", actor=ACTOR, scene_input=query, input_bytes=0)
-        budget = len(encode(dropped).encode("utf-8"))
+        budget = len(encode(first).encode("utf-8")) - 1
         trimmed = build_context(replay, "open_character", actor=ACTOR, scene_input=query, input_bytes=budget)
-        self.assertEqual(trimmed, dropped)
+        self.assertLessEqual(len(encode(trimmed).encode("utf-8")), budget)
         full, reduced = (json.loads(messages[1]["content"]) for messages in (first, trimmed))
         self.assertIn(old["id"], full["current"]["valid_refs"])
         self.assertNotIn(old["id"], reduced["current"]["valid_refs"])
         self.assertNotIn("recalled_events", reduced["memory"])
         self.assertEqual(reduced["memory"]["events"], full["memory"]["events"])
         self.assertEqual(reduced["actor"], full["actor"])
+
+    def test_over_budget_opening_and_older_events_yield_to_current_turn(self):
+        locked = fixture_definition()
+        locked["mod"]["opening"]["text"] = "纸窗上映着长长的树影。" * 60
+        replay = Replay(locked)
+        for index in range(4):
+            replay.append(f"scene-{index}", index,
+                          {"op": "player_rp", "text": f"玩家翻到第 {index + 1} 页。" + "窗纱随风轻轻摇动。" * 25})
+        query = ("rp", "玩家合上了书。")
+        turn = {"scene_site": replay.state["position"]["player"],
+                "entity_refs": [{"id": "home", "name": "住处", "kind": "location"}]}
+        for task, actor in (("open_character", ACTOR), ("open_world", None)):
+            with self.subTest(task=task):
+                options = {"actor": actor, "scene_input": query, "turn": turn}
+                full_messages = build_context(replay, task, **options)
+                full = json.loads(full_messages[1]["content"])
+                opening_bytes = len(encode(full["current"]["opening"]).encode("utf-8"))
+                budget = len(encode(full_messages).encode("utf-8")) - opening_bytes - 100
+                messages = build_context(replay, task, input_bytes=budget, **options)
+                self.assertLessEqual(len(encode(messages).encode("utf-8")), budget)
+                reduced = json.loads(messages[1]["content"])
+                self.assertEqual(reduced["actor"], full["actor"])
+                self.assertEqual(reduced["mod"], full["mod"])
+                self.assertNotIn("opening", reduced["current"])
+                for key in ("input", "turn", "entities", "location"):
+                    self.assertEqual(reduced["current"][key], full["current"][key])
+                self.assertEqual(reduced["memory"]["events"], full["memory"]["events"][1:])
+                refs = sorted(row["id"] for row in reduced["memory"]["events"])
+                self.assertEqual(reduced["current"]["valid_refs"], refs)
+                self.assertEqual(reduced["current"]["public_refs"], refs)
+
+    def test_explicit_reference_recalls_correct_source_when_display_names_match(self):
+        locked = fixture_definition()
+        locked["mod"].setdefault("items", []).append({"id": "berry_cake", "name": "蛋糕"})
+        locked["mod"].setdefault("residents", []).append({"id": "cake_friend", "name": "蛋糕"})
+        replay = Replay(locked)
+        correct = replay.append("cake-source", 0, event("world", target="berry_cake", text="留在窗台的那块是草莓味。"))
+        replay.append("friend-source", 1, event("world", target="cake_friend", text="来访的旅客买好了今晚的车票。"))
+        for i in range(4):
+            replay.append(f"filler-{i}", i + 2, {"op": "player_rp", "text": f"玩家翻看书页 {i}。"})
+        messages = build_context(replay, "open_character", actor=ACTOR, scene_input=("rp", "玩家想起了蛋糕。"),
+                                 turn={"entity_refs": [{"id": "berry_cake", "name": "蛋糕", "kind": "object"}]})
+        memory = json.loads(messages[1]["content"])["memory"]
+        self.assertEqual([row["id"] for row in memory["recalled_events"]], [correct["id"]])
+
+    def test_custom_card_fields_follow_their_role_context(self):
+        locked = fixture_definition()
+        attitude = [{"label": "对玛丽的态度", "value": "感激她去年的帮助。"}]
+        background = [{"label": "过去", "value": "在远处经营旧书店。"}]
+        locked["actors"][ACTOR]["custom_fields"] = attitude
+        locked["player"]["custom_fields"] = background
+        replay = Replay(locked)
+        role = json.loads(build_context(replay, "open_character", actor=ACTOR)[1]["content"])
+        world = json.loads(build_context(replay, "open_world")[1]["content"])
+        self.assertEqual(role["actor"]["custom_fields"], attitude)
+        self.assertNotIn("custom_fields", role["current"]["player"])
+        self.assertEqual(world["current"]["player"]["custom_fields"], background)
 
     def test_knowledge_distinguishes_a_witness_a_recipient_and_an_uninformed_character(self):
         locked = fixture_definition()
@@ -213,7 +269,61 @@ class PromptTests(TestCase):
 
 
 class EngineTests(TestCase):
-    def test_draft_greenhouse_cannot_open_and_three_original_mods_can_lock(self):
+    def test_realistic_routines_follow_local_time_and_respect_life_form_needs(self):
+        fixture = fixture_definition()
+        mod, player = fixture["mod"], fixture["player"]
+        mod["calendar"] = {"time_mode": "realistic", "timezone": "Asia/Shanghai"}
+        clip = fixture["actors"][ACTOR]
+        keeper = {**clip, "card_id": "keeper", "name": "阿槐", "life_form_id": None,
+                  "life_form": {"needs": ["睡眠", "进食"]}}
+        guest = {**keeper, "card_id": "guest", "name": "阿岸"}
+        locked = definition(mod, [clip, keeper, guest], player, start="2026-12-08T15:30:00+00:00")
+        replay = Replay(locked)
+        self.assertIsNone(replay.routine_of(ACTOR))
+        self.assertEqual(replay.routine_of("keeper")["phase"], "sleep")
+        self.assertEqual(replay.routine_of("guest")["phase"], "sleep")
+        entries = replay.routine_entries()
+        self.assertEqual(len(entries), 2)
+        self.assertEqual({entry["proposal"]["detail"] for _, entry in entries}, {"进入夜间睡眠"})
+        for command, entry in entries:
+            replay.append(command, replay.state["version"], entry)
+        self.assertEqual(replay.routine_entries(), [])
+
+        command, wake = replay.wake_entry("keeper")
+        replay.append(command, replay.state["version"], wake)
+        replay = replay_records(locked, replay.events)
+        self.assertIsNone(replay.routine_of("keeper"))
+        replay.append("dawn", replay.state["version"], {"op": "advance", "minutes": 480})
+        breakfast = [event["proposal"] for _, event in replay.routine_entries()]
+        self.assertEqual(replay.routine_of("keeper")["period"], "breakfast")
+        self.assertTrue(any(item["target"] == "keeper" and "阿槐" in item["text"] for item in breakfast))
+
+        locked["mod"]["calendar"]["time_mode"] = "dreamlike"
+        dream = Replay(locked)
+        self.assertIsNone(dream.routine_of("keeper"))
+        self.assertEqual(dream.routine_entries(), [])
+        _, context = build_context(dream, "open_character", actor="keeper")
+        self.assertEqual(json.loads(context["content"])["mod"]["time_mode"], "dreamlike")
+
+    def test_player_card_context_respects_scene_and_private_profile(self):
+        locked = fixture_definition()
+        locked["player"].update(gender="女性", appearance="戴一条绿围巾", background="旧日的秘密经历",
+                                personality_optional="慢热")
+        replay = Replay(locked)
+        _, context = build_context(replay, "open_character", actor=ACTOR)
+        visible = json.loads(context["content"])
+        self.assertEqual(visible["actor"]["appearance"], "木柄夹子")
+        self.assertEqual(visible["current"]["player"]["appearance"], "戴一条绿围巾")
+        self.assertEqual(visible["current"]["player"]["gender"], "女性")
+        self.assertNotIn("background", visible["current"]["player"])
+        self.assertNotIn("personality_optional", visible["current"]["player"])
+        replay.move_subject("player", "window")
+        _, away = build_context(replay, "open_character", actor=ACTOR)
+        self.assertNotIn("player", json.loads(away["content"])["current"])
+        _, world = build_context(replay, "open_world")
+        self.assertEqual(json.loads(world["content"])["current"]["player"]["background"], "旧日的秘密经历")
+
+    def test_draft_greenhouse_cannot_open_and_demo_mods_can_lock(self):
         greenhouse = Path("mods/greenhouse_no_0/mod.yaml")
         validate(greenhouse, "mod", draft=True)
         with self.assertRaises(TemplateError):
@@ -221,7 +331,8 @@ class EngineTests(TestCase):
         fixture = fixture_definition()
         card = dict(fixture["actors"][ACTOR])
         card.pop("life_form_id")
-        for path in sorted(Path("templates/demo_mods").glob("*.yaml")):
+        demos = sorted(Path("templates/demo_mods").glob("*.yaml")) + [greenhouse.parent / "playtest/mod.yaml"]
+        for path in demos:
             with self.subTest(path=path):
                 locked = definition(load_template(path), [card], fixture["player"], start=fixture["start"])
                 self.assertEqual(Replay(locked).state["position"][ACTOR], locked["mod"]["opening"]["location_id"])
@@ -274,6 +385,15 @@ class StoreTests(TestCase):
         self.admin = AdminService(self.store, "alice", CONFIG)
         self.locked = fixture_definition()
         self.admin.create("one", self.locked)
+
+    def test_explicit_empty_cast_can_be_saved_and_reopened(self):
+        mod = self.locked["mod"]
+        mod["calendar"] = {"time_mode": "realistic"}
+        empty = definition(mod, [], self.locked["player"], allow_empty_cast=True)
+        self.store.create("alice", "empty", empty)
+        reopened = self.store.load("alice", "empty")
+        self.assertEqual(reopened.locked["actors"], {})
+        self.assertEqual(reopened.routine_entries(), [])
 
     def test_isolation_locking_and_distinct_provenance(self):
         self.admin.create("parallel", self.locked)

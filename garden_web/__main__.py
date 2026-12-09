@@ -21,6 +21,9 @@ from garden_engine.backup import LIMIT, pack_save
 from garden_engine.store import NotFound, validate_scope
 
 from .access import INVITE_SECONDS, REACTIONS, SESSION_SECONDS, Access, LoginRequired, TooFrequent, cookie_value
+from .authoring import MAX_DRAFT_BODY, character_draft
+from .card_assets import MAX_UPLOAD_BODY
+from .catalog import MAX_CATALOG_BODY
 from .game import JOB_ID, OWNER, Garden
 from .runtime import atomic_text, utc
 
@@ -31,10 +34,13 @@ ASSETS = {"/": ("index.html", "text/html"), "/style.css": ("style.css", "text/cs
 MAX_BODY = LIMIT * 4 // 3 + 16384
 LOG_READS = {"init", "history", "export", "draft", "models"}
 LOG_POLLING = {"save", "trace", "directory", "reactions", "guest"}
+CATALOG_WRITES = {"personas", "persona-delete", "character-cards", "character-copy", "character-delete",
+                  "character-import", "character-export", "modules", "module-copy", "module-delete",
+                  "module-import", "module-export", "card-asset-upload", "card-asset-delete", "character-draft"}
 LOG_WRITES = {"login", "logout", "reaction", "join", "shutdown", "share", "invitation", "models", "model-catalog",
-              "check", "draft", "personas", "display", "create", "ooc", "queue-rp", "discard-rp", "record-failed-rp",
+              "check", "draft", "display", "create", "ooc", "queue-rp", "discard-rp", "record-failed-rp",
               "write-note", "remove-note", "move-player", "turn", "lifecycle", "narration", "routes", "background", "restore",
-              "image-settings", "illustration", "npc-card"}
+              "image-settings", "illustration", "npc-card", *CATALOG_WRITES}
 LOG_WORLD_WRITES = {"create", "share", "ooc", "queue-rp", "discard-rp", "record-failed-rp", "write-note",
                     "remove-note", "move-player", "turn", "lifecycle", "narration", "routes", "background", "restore", "illustration",
                     "npc-card"}
@@ -248,8 +254,14 @@ class Handler(BaseHTTPRequestHandler):
         if path not in anonymous and not self.is_owner():
             self.drain_small_body()
             raise LoginRequired("请先登录玩家模式")
-        obj = self.read_body(4096 if path in anonymous else MAX_BODY)
-        if path.removeprefix("/api/") in LOG_WORLD_WRITES:
+        scope = path.removeprefix("/api/")
+        limit = MAX_CATALOG_BODY if scope in CATALOG_WRITES else MAX_BODY
+        if scope == "card-asset-upload":
+            limit = MAX_UPLOAD_BODY
+        elif scope == "character-draft":
+            limit = MAX_DRAFT_BODY
+        obj = self.read_body(4096 if path in anonymous else limit)
+        if scope in LOG_WORLD_WRITES:
             self.request_scope(obj)
         return self.actions(path, obj)
 
@@ -359,6 +371,12 @@ class Handler(BaseHTTPRequestHandler):
             return garden.illustrations.settings()
         if path == "/api/draft":
             return garden.draft_view(query.get("kind"))
+        if path == "/api/library":
+            return garden.catalog.library()
+        if path == "/api/card-asset":
+            content, mime = garden.catalog.read_asset(query.get("kind"), query.get("card"), query.get("asset"))
+            self.send(200, content, mime)
+            return None
         world = query.get("world")
         if path == "/api/save":
             return garden.status(world)
@@ -454,8 +472,8 @@ class Handler(BaseHTTPRequestHandler):
                                        consent=obj.get("consent") is True)
         if path == "/api/draft":
             return garden.save_draft(obj.get("kind"), obj.get("text"), obj.get("public_profile"))
-        if path == "/api/personas":
-            return garden.save_persona(obj.get("name"), obj.get("identity", ""), obj.get("species", ""))
+        if path.removeprefix("/api/") in CATALOG_WRITES:
+            return self.catalog_action(path, obj)
         if path == "/api/display":
             return garden.set_display_timezone(obj.get("timezone"))
         world = obj.get("world")
@@ -503,6 +521,32 @@ class Handler(BaseHTTPRequestHandler):
             garden.admin().restore(world, data)
             return garden.status(world)
         raise NotFound()
+
+    def catalog_action(self, path, obj):
+        catalog = self.server.garden.catalog
+        if path == "/api/character-draft":
+            return character_draft(self.server.garden, obj)
+        if path == "/api/personas":
+            return catalog.save_persona(obj)
+        if path == "/api/character-cards":
+            return catalog.save_character(obj)
+        if path == "/api/modules":
+            return catalog.save_module(obj)
+        if path == "/api/character-import":
+            return catalog.import_character(obj.get("data"))
+        if path == "/api/module-import":
+            return catalog.import_module(obj.get("data"))
+        if path == "/api/card-asset-upload":
+            return catalog.upload_asset(obj)
+        if path == "/api/card-asset-delete":
+            return catalog.delete_asset(obj)
+        action = {"/api/persona-delete": catalog.delete_persona,
+                  "/api/character-copy": catalog.copy_character, "/api/character-delete": catalog.delete_character,
+                  "/api/character-export": catalog.export_character, "/api/module-copy": catalog.copy_module,
+                  "/api/module-delete": catalog.delete_module, "/api/module-export": catalog.export_module}.get(path)
+        if action is None:
+            raise NotFound()
+        return action(obj.get("id"))
 
 
 class InviteServer(BoundedServer):

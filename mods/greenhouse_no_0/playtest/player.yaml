@@ -1,0 +1,12 @@
+schema_version: '0.1'
+name: 行旅人
+identity: 箱中温室的家人
+species: ''
+age: null
+background: ''
+appearance: ''
+autopilot:
+  simple_actions: true
+  casual_dialogue: true
+  major_commitments: false
+  major_relationship_decisions: false

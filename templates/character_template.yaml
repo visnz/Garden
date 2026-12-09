@@ -1,6 +1,7 @@
 schema_version: '0.1'
 card_id: example_character
 name: ''
+nickname: ''
 aliases: []
 species: ''
 identity: ''
@@ -25,6 +26,7 @@ independence: ''
 companionship_preference: ''
 player_relationship: ''
 player_address: ''
+player_calls_character: ''
 npc_relationships: []
 private_seeds: []
 world_adaptation: ''

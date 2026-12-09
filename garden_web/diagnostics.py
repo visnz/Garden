@@ -10,13 +10,75 @@ from datetime import datetime, timezone
 JSON_FENCE = re.compile(r"```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```", re.IGNORECASE)
 THINKING_HEADER = re.compile(r"^<(think|thinking)>[\s\S]*?</\1>\s*", re.IGNORECASE)
 JSON_STRING = re.compile(r'"(?:[^"\\]|\\[\s\S])*"')
+PROSE_START = re.compile(r'"(?:text|detail|reason|reply)"\s*:\s*"')
+NEXT_FIELD = re.compile(r'\s*"[a-z][a-z0-9_]*"\s*:')
+STRING_END = re.compile(r'\s*(?:}|,\s*"[a-z][a-z0-9_]*"\s*:)')
 KNOWN_FIELDS = {"kind", "target", "detail", "refs", "visibility", "text", "decision", "reason",
-                "initiative", "reply", "ok", "invite"}
+                "initiative", "reply", "ok", "invite", "quantity", "recipient", "split_after"}
 FINISH_REASONS = {"stop", "length", "content_filter", "tool_calls", "function_call"}
 
 
 def escape_json_lines(raw):
     return JSON_STRING.sub(lambda match: match[0].replace("\r", "\\r").replace("\n", "\\n").replace("\t", "\\t"), raw)
+
+
+def escape_prose_quotes(raw):
+    """Escape interior quotes in prose fields with a clear closing delimiter."""
+    offset = 0
+    escaped = []
+    while (opening := raw.find('"', offset)) >= 0:
+        field = PROSE_START.match(raw, opening)
+        if not field:
+            token = JSON_STRING.match(raw, opening)
+            if not token:
+                return raw
+            offset = token.end()
+            continue
+        offset = field.end()
+        while offset < len(raw):
+            char = raw[offset]
+            if char == "\\":
+                offset += 2
+                continue
+            offset += 1
+            if char == '"':
+                if STRING_END.match(raw, offset):
+                    break
+                if NEXT_FIELD.match(raw, offset):
+                    return raw
+                escaped.append(offset - 1)
+        else:
+            return raw
+    if not escaped:
+        return raw
+    parts = []
+    start = 0
+    for offset in escaped:
+        parts.append(raw[start:offset])
+        start = offset
+    parts.append(raw[start:])
+    return "\\".join(parts)
+
+
+def normalize_object(raw):
+    baseline = escape_json_lines(raw)
+    try:
+        return baseline, type(json.loads(baseline)) is dict
+    except json.JSONDecodeError as error:
+        if not raw.startswith("{") or not raw.endswith("}"):
+            return baseline, False
+        candidate = escape_json_lines(escape_prose_quotes(raw))
+        if error.msg == "Expecting ',' delimiter" and NEXT_FIELD.match(baseline, error.pos):
+            candidate = baseline[:error.pos] + "," + baseline[error.pos:]
+        if candidate != baseline:
+            try:
+                if type(json.loads(candidate)) is dict:
+                    return candidate, True
+            except (ValueError, RecursionError):
+                pass
+        return baseline, False
+    except RecursionError:
+        return baseline, False
 
 
 def model_json(raw):
@@ -30,14 +92,10 @@ def model_json(raw):
     if not fences:
         start, end = raw.find("{"), raw.rfind("}")
         if 0 <= start < end and (start != 0 or end != len(raw) - 1):
-            envelope = escape_json_lines(raw[start:end + 1])
-            # Reject multiple objects and malformed JSON during envelope recovery.
-            try:
-                if type(json.loads(envelope)) is dict:
-                    return envelope
-            except (ValueError, RecursionError):
-                pass
-    return escape_json_lines(raw)
+            envelope, valid = normalize_object(raw[start:end + 1])
+            if valid:
+                return envelope
+    return normalize_object(raw)[0]
 
 
 def response_metadata(result, structured):

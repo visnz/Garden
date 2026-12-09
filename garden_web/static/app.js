@@ -1,4 +1,4 @@
-import {splitMessage} from "./message.mjs";
+import {createItemReferenceFormatter, splitMessage, visibleReferences} from "./message.mjs";
 
 const $ = id => document.getElementById(id);
 const state = {token: "", owner: false, worlds: [], demos: [], save: null, shared: null, settings: null,
@@ -32,7 +32,14 @@ const publicFields = {identity: "身份", gender: "性别", intro: "简介"};
 const providerNames = {mock: "离线 Mock", deepseek: "DeepSeek API", bailian: "阿里云百炼 API", custom: "自定义 API"};
 const providerName = id => state.settings?.providers[id]?.label ?? providerNames[id] ?? id;
 const roleNames = {character: "角色", support: "同场角色", world: "世界"};
-let liveReveals = new Map();
+const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+const replyHighlight = typeof Highlight === "function" && globalThis.CSS?.highlights ? new Highlight() : null;
+const replyCharacters = typeof Intl.Segmenter === "function" ? new Intl.Segmenter("zh") : null;
+const liveReveals = new Map();
+let revealRows = [];
+let revealFrame = 0;
+let storyCatchingUp = false;
+if (replyHighlight) CSS.highlights.set("garden-unrevealed", replyHighlight);
 const bubblePalette = [
   ["冰蓝", "#eaf5ff"], ["雾紫", "#f0ebf8"], ["薄荷", "#e8f3ef"], ["浅杏", "#faf0e3"],
   ["淡粉", "#faedf2"], ["浅湖", "#e6f3f5"], ["浅青", "#ecf2e7"], ["云灰", "#eef0f5"],
@@ -170,7 +177,7 @@ $("clear-notifications").addEventListener("click", () => {
   $("clear-notifications").hidden = true;
 });
 
-async function api(path, body, refreshed = false) {
+async function api(path, body, options = {}, refreshed = false) {
   const token = state.token;
   let response, result;
   try {
@@ -189,11 +196,11 @@ async function api(path, body, refreshed = false) {
     if (initial.token && initial.token !== token) {
       state.token = initial.token;
       // This response is sent before any operation is dispatched, so the request is safe to repeat once.
-      return api(path, body, true);
+      return api(path, body, options, true);
     }
   }
   if (!response.ok) {
-    if (response.status === 401 && state.owner) window.location.reload();
+    if (response.status === 401 && state.owner && !options.preserveDraft) window.location.reload();
     throw new Error(result.error ?? "请求失败");
   }
   return result;
@@ -303,6 +310,100 @@ function renderWorlds() {
   if (state.worlds.some(world => world.world === chosen)) picker.value = chosen;
 }
 
+function storyEvents(save) {
+  return state.view === "featured" ? (save.featured.length ? save.featured : save.history.slice(-4)) : save.history;
+}
+
+function queueLiveReplies(previous, save) {
+  if (!replyHighlight || reducedMotion.matches || document.hidden || $("play").hidden || storyCatchingUp
+      || save.lifecycle !== "active" || save.version <= previous.version) return;
+  const tail = previous.history.at(-1)?.id;
+  const start = tail ? save.history.findIndex(event => event.id === tail) + 1 : 0;
+  if (tail && !start) return;
+  const visible = new Set(storyEvents(save).map(event => event.id));
+  const now = performance.now();
+  let next = now;
+  for (const [id, reveal] of liveReveals) {
+    if (reveal.end <= now) liveReveals.delete(id);
+    else next = Math.max(next, reveal.end + 130);
+  }
+  for (const event of save.history.slice(start)) {
+    if (!visible.has(event.id) || event.kind === "rp" || event.speaker_id === "player" || liveReveals.has(event.id)) continue;
+    const text = visibleReferences(event.text);
+    if (!text.trim()) continue;
+    const offsets = [0];
+    for (const segment of replyCharacters ? replyCharacters.segment(text) : text) {
+      offsets.push(offsets.at(-1) + (segment.segment ?? segment).length);
+    }
+    const duration = Math.min(4800, Math.max(260, (offsets.length - 1) * 27));
+    liveReveals.set(event.id, {start: next, end: next + duration, offsets});
+    next += duration + 130;
+  }
+}
+
+function detachLiveReplies() {
+  if (revealFrame) cancelAnimationFrame(revealFrame);
+  revealFrame = 0;
+  replyHighlight?.clear();
+  revealRows = [];
+}
+
+function finishLiveReplies() {
+  const reader = $("story-scroll");
+  const following = revealRows.some(item => item.row.hidden)
+    && reader.scrollHeight - reader.scrollTop - reader.clientHeight < 48;
+  for (const item of revealRows) item.row.hidden = false;
+  detachLiveReplies();
+  liveReveals.clear();
+  if (following) reachLatest();
+}
+
+function attachLiveReply(row, paragraph, id) {
+  const reveal = liveReveals.get(id);
+  if (!reveal || reveal.end <= performance.now() || !paragraph.firstChild) return;
+  const range = document.createRange();
+  range.selectNodeContents(paragraph);
+  const text = paragraph.firstChild;
+  row.hidden = reveal.start > performance.now();
+  replyHighlight.add(range);
+  revealRows.push({row, text, range, id, reveal, count: 0});
+}
+
+function paintLiveReplies(now) {
+  revealFrame = 0;
+  const reader = $("story-scroll");
+  let following;
+  revealRows = revealRows.filter(item => {
+    const {row, text, range, id, reveal} = item;
+    if (now < reveal.start) return true;
+    if (row.hidden) {
+      following ??= reader.scrollHeight - reader.scrollTop - reader.clientHeight < 48;
+      row.hidden = false;
+    }
+    if (now >= reveal.end) {
+      replyHighlight.delete(range);
+      liveReveals.delete(id);
+      return false;
+    }
+    const count = Math.max(1, Math.floor((now - reveal.start) / (reveal.end - reveal.start) * (reveal.offsets.length - 1)));
+    if (count !== item.count) {
+      range.setStart(text, reveal.offsets[count]);
+      item.count = count;
+    }
+    return true;
+  });
+  if (following) reachLatest();
+  if (revealRows.length) revealFrame = requestAnimationFrame(paintLiveReplies);
+}
+
+reducedMotion.addEventListener("change", event => { if (event.matches) finishLiveReplies(); });
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    storyCatchingUp = true;
+    finishLiveReplies();
+  }
+});
+
 function renderStory(scroll = "preserve") {
   const save = state.save;
   const reader = $("story-scroll");
@@ -328,7 +429,8 @@ function renderStory(scroll = "preserve") {
     tab.setAttribute("aria-pressed", String(state.view === view));
   }
   $("older").hidden = state.view !== "history" || !save.older;
-  const events = state.view === "featured" ? (save.featured.length ? save.featured : save.history.slice(-4)) : save.history;
+  const events = storyEvents(save);
+  detachLiveReplies();
   const entries = [];
   const anchored = new Map();
   const notes = new Map();
@@ -353,7 +455,8 @@ function renderStory(scroll = "preserve") {
     }
     entries.push(recordRow(event, true), ...(notes.get(event.id) ?? []), ...(anchored.get(event.id) ?? []));
   }
-  if (!save.opening_recorded && ((state.view === "history" && !save.older) || !events.length)) {
+  const showOpening = state.view === "history" ? !save.older : save.authored_module;
+  if (!save.opening_recorded && (showOpening || !events.length)) {
     const opening = element("li", "", "entry entry-opening");
     const meta = element("div", "", "entry-meta");
     meta.append(element("strong", "开场"), noteButton("opening"));
@@ -361,6 +464,7 @@ function renderStory(scroll = "preserve") {
     entries.unshift(opening, ...(notes.get("opening") ?? []));
   }
   $("entries").replaceChildren(...entries);
+  if (revealRows.length) paintLiveReplies(performance.now());
   renderPending(save.pending);
   if (scroll === "prepend") {
     reader.scrollTop = topBefore + reader.scrollHeight - heightBefore;
@@ -380,11 +484,6 @@ function recordRow(event, compactTime = false) {
     const color = speakerColor(category === "player" ? "player" : event.speaker_id);
     if (color) paintBubble(row, color);
   }
-  const revealAt = compactTime ? liveReveals.get(event.id) : undefined;
-  if (revealAt > performance.now()) {
-    row.classList.add("entry-arriving");
-    row.style.animationDelay = Math.max(0, revealAt - performance.now()) + "ms";
-  }
   const time = event.message_at ? messageTime(event.message_at, event.kind === "rp" ? "发送时间" : "回应时间", compactTime)
     : element("time", compactTime ? storyTime(new Date(event.clock), liveClock(state.save)) : formatTime(event.clock));
   if (!event.message_at) {
@@ -397,7 +496,10 @@ function recordRow(event, compactTime = false) {
     appendCallMark(meta, event.id, false, state.save.call_marks?.[event.id]);
     meta.append(noteButton(event.id, event.clock));
   }
-  row.append(meta, element("p", visibleReferences(event.text)));
+  const paragraph = compactTime && category === "player" ? rpParagraph(event.text)
+    : element("p", visibleReferences(event.text));
+  row.append(meta, paragraph);
+  if (compactTime) attachLiveReply(row, paragraph, event.id);
   return row;
 }
 
@@ -554,8 +656,12 @@ function renderOoc(turn) {
   return row;
 }
 
-function visibleReferences(text) {
-  return text.replace(/@\[([^\]\n|]+)(?:\|[a-z][a-z0-9_-]*)?\]/g, "@$1");
+function rpParagraph(text) {
+  const format = state.catalog?.world === state.save?.world ? state.catalog?.formatItemReferences : null;
+  if (!format || !text.includes("@")) return element("p", visibleReferences(text));
+  const paragraph = element("p");
+  paragraph.append(...format(text).map(part => part.item ? element("span", part.text, "item-reference") : part.text));
+  return paragraph;
 }
 
 function renderPending(pending = []) {
@@ -568,7 +674,7 @@ function renderPending(pending = []) {
       meta.append(messageTime(item.message_at, "发送时间"));
       body.append(meta);
     }
-    const phrase = element("p", visibleReferences(item.text));
+    const phrase = rpParagraph(item.text);
     if (item.running) phrase.setAttribute("aria-busy", "true");
     body.append(phrase);
     if (item.error) {
@@ -650,9 +756,12 @@ async function refreshCollection(save) {
     const next = {world: save.world, version: save.version, entities: data.entities ?? [],
       places: data.places, inventory: data.inventory ?? []};
     const old = state.catalog;
-    const changed = !old || old.world !== save.world || ["entities", "places", "inventory"]
+    const entitiesChanged = old?.world !== save.world || JSON.stringify(old.entities) !== JSON.stringify(next.entities);
+    const changed = entitiesChanged || ["places", "inventory"]
       .some(key => JSON.stringify(old[key]) !== JSON.stringify(next[key]));
+    next.formatItemReferences = entitiesChanged ? createItemReferenceFormatter(next.entities) : old.formatItemReferences;
     state.catalog = next;
+    if (entitiesChanged && !$("play").hidden) renderStory();
     if (state.detail) {
       const previous = state.detail;
       params.set("entry", previous.entity.id);
@@ -1156,12 +1265,26 @@ function drawMapConnections(canvas, cards, edges) {
   }
 }
 
-function openDemoPicker() {
-  if (!state.demos.length) {
+const personaFields = ["name", "nickname", "gender", "identity", "species", "appearance", "personality", "background", "notes"];
+const addressFields = ["player_address", "player_calls_character"];
+const extendedCardFields = [...personaFields, "player_relationship", ...addressFields, "speech_style", "communication"];
+
+function cardLabel(card) {
+  return card.nickname && card.nickname !== card.name ? card.name + "（" + card.nickname + "）" : card.name;
+}
+
+function readCardFields(form, fields) {
+  return Object.fromEntries(fields.map(name => [name, form.elements.namedItem(name).value.trim()]));
+}
+
+function openDemoPicker(preferred = "") {
+  const choices = preferred === "draft" ? [{name: "当前 YAML 草稿", mod_id: "draft"}, ...state.demos] : state.demos;
+  if (!choices.length) {
     notice("当前服务没有返回试玩模组，请重启 Garden 后刷新页面。", true);
     return;
   }
-  $("entry-module").replaceChildren(...state.demos.map(d => new Option(d.name, d.mod_id)));
+  $("entry-module").replaceChildren(...choices.map(d => new Option(d.name + (d.builtin ? " · 范例模组" : ""), d.mod_id)));
+  if (choices.some(d => d.mod_id === preferred)) $("entry-module").value = preferred;
   renderPersonas("");
   $("entry-status").textContent = "";
   $("persona-editor").open = false;
@@ -1170,21 +1293,51 @@ function openDemoPicker() {
 
 function renderPersonas(selected) {
   $("entry-persona").replaceChildren(new Option("使用模组预设身份", ""),
-    ...state.personas.map(p => new Option(p.name + (p.identity ? " · " + p.identity : ""), p.id)));
+    ...state.personas.map(p => new Option(cardLabel(p) + (p.identity ? " · " + p.identity : ""), p.id)));
   $("entry-persona").value = selected;
+  renderEntryDefaultCard();
+  renderEntryPersona();
+}
+
+function renderEntryDefaultCard() {
+  const id = $("entry-module").value;
+  const module = library?.modules.find(module => module.id === id);
+  const demo = state.demos.find(demo => demo.mod_id === id);
+  const ref = module ? module.player_card_id : demo?.player_card_id;
+  const preset = library ? moduleCardOptions().find(card => card.id === ref)
+    : state.personas.find(card => cardReference(card, "self") === ref) ?? demo?.player_card;
+  $("entry-persona").options[0].textContent = preset ? "使用模组预设 · " + cardLabel(preset) : "使用模组预设身份";
+}
+
+function renderEntryPersona() {
+  const selected = state.personas.find(persona => persona.id === $("entry-persona").value);
   $("entry-adaptation").value = "";
   $("adaptation-row").hidden = !selected;
+  const details = $("entry-persona-details");
+  const labels = {gender: "性别", species: "种族", appearance: "外貌", personality: "性格", background: "背景"};
+  const rows = Object.entries(labels).flatMap(([field, label]) => selected?.[field]
+    ? [element("dt", label), element("dd", selected[field])] : []);
+  details.replaceChildren(...rows);
+  details.hidden = !rows.length;
 }
 
 bindHint($("demo-info"), () => [state.demos.find(d => d.mod_id === $("entry-module").value)?.description].filter(Boolean));
-$("entry-persona").onchange = () => renderPersonas($("entry-persona").value);
-click("persona-store", async () => {
+$("entry-persona").addEventListener("change", renderEntryPersona);
+$("entry-module").addEventListener("change", renderEntryDefaultCard);
+submit("entry-persona-form", async () => {
+  const form = $("entry-persona-form");
   try {
-    const persona = await api("personas", {name: $("persona-name").value, identity: $("persona-identity").value,
-      species: $("persona-species").value});
+    const persona = await api("personas", readCardFields(form, personaFields));
     state.personas.push(persona);
+    if (library) {
+      library.personas.push(persona);
+      library.card_options.push({id: cardReference(persona, "self"), name: persona.name, nickname: persona.nickname,
+        kind: "self", builtin: false});
+      renderCardPicker();
+      renderModuleCast();
+    }
     renderPersonas(persona.id);
-    for (const id of ["persona-name", "persona-identity", "persona-species"]) $(id).value = "";
+    form.reset();
     $("persona-editor").open = false;
     $("entry-status").textContent = "自设卡已保存。";
   } catch (error) { $("entry-status").textContent = error.message; }
@@ -1196,7 +1349,7 @@ click("entry-confirm", async () => {
   } catch (error) { $("entry-status").textContent = error.message; }
 });
 
-function assignSave(save, scroll) {
+function assignSave(save, scroll, reveal = false) {
   if (state.save?.world !== save.world || state.save.version !== save.version) {
     state.inspiration = null;
     $("action-inspiration-generate").textContent = "生成灵感";
@@ -1206,16 +1359,11 @@ function assignSave(save, scroll) {
   }
   if (state.save?.world !== save.world) {
     $("story-debug-list").replaceChildren();
-    liveReveals = new Map();
+    finishLiveReplies();
   } else {
     save.call_marks = {...state.save.call_marks, ...save.call_marks};
-    if (save.version !== state.save.version) {
-      const known = new Set(state.save.history.map(event => event.id));
-      const replies = save.history.filter(event => event.kind !== "rp" && event.message_at && !known.has(event.id)
-        && Math.abs(Date.now() - new Date(event.message_at).getTime()) < 20000).slice(-3);
-      const now = performance.now();
-      liveReveals = new Map(replies.map((event, index) => [event.id, now + index * 440]));
-    }
+    if (save.lifecycle !== "active") finishLiveReplies();
+    else if (reveal) queueLiveReplies(state.save, save);
   }
   state.save = save;
   renderBackgroundUsage(save.background);
@@ -1230,7 +1378,7 @@ function assignSave(save, scroll) {
   }
 }
 
-function assignLatestSave(save) {
+function assignLatestSave(save, reveal = false) {
   const previous = state.save;
   if (previous?.world !== save.world || previous.version > save.version) return;
   const known = new Set(save.history.map(event => event.id));
@@ -1239,11 +1387,13 @@ function assignLatestSave(save) {
     save.history.unshift(...earlier);
     save.older = previous.older;
   }
-  assignSave(save);
+  assignSave(save, undefined, reveal);
 }
 
 async function choose(world) {
+  finishLiveReplies();
   const save = await api("save?world=" + encodeURIComponent(world));
+  storyCatchingUp = false;
   state.ooc = [];
   state.marks = new Map();
   state.markStamp = "";
@@ -1410,10 +1560,19 @@ async function create(source, persona = null, adaptation = "") {
 }
 
 function show(section) {
-  for (const tab of ["play", "image", "admin"]) {
+  hideHint();
+  if (section !== "play" && !$("play").hidden) {
+    storyCatchingUp = true;
+    finishLiveReplies();
+  }
+  for (const tab of ["play", "cards", "modules", "admin"]) {
     $(tab).hidden = section !== tab;
     $(tab + "-tab").classList.toggle("active", section === tab);
+    $(tab + "-tab").setAttribute("aria-current", section === tab ? "page" : "false");
   }
+  const authoring = section === "cards" || section === "modules";
+  $("save-sidebar").hidden = authoring;
+  $("owner-shell").classList.toggle("authoring", authoring);
   document.body.classList.toggle("playing", section === "play");
   if (section === "play" && state.save) {
     updateClock();
@@ -1497,7 +1656,7 @@ async function playTurn(kind, detail) {
     world: save.world, version: save.version, kind, job: crypto.randomUUID(), consent: true, ...detail,
   });
   state.view = "history";
-  assignSave(latest, "latest");
+  assignSave(latest, "latest", true);
   if (latest.rejected) {
     notice(latest.reason, true);
   } else {
@@ -1506,10 +1665,11 @@ async function playTurn(kind, detail) {
   }
 }
 
-function modelOptions(select, selected, check = false) {
-  const options = [new Option("Mock（离线）", "mock"), ...state.settings.models.map(profile => {
-    const needsKey = !state.settings.providers[profile.provider]?.has_key;
-    const label = `${profile.model_id} · ${providerName(profile.provider)} (${profile.id})`;
+function modelOptions(select, selected, check = false, settings = state.settings) {
+  const options = [new Option("Mock（离线）", "mock"), ...settings.models.map(profile => {
+    const provider = settings.providers[profile.provider];
+    const needsKey = !provider?.has_key;
+    const label = `${profile.model_id} · ${provider?.label ?? providerNames[profile.provider] ?? profile.provider} (${profile.id})`;
     const option = new Option(label + (needsKey ? " · 缺少 Key" : ""), profile.id);
     option.disabled = check && needsKey;
     return option;
@@ -1656,10 +1816,11 @@ let serverLogStamp = "";
 let serverLogLoading = false;
 const serverLogActions = {start: "服务启动", stop: "服务停止", character: "角色模型", world: "世界模型",
   support: "同场角色模型", check: "连接测试", rp: "玩家回合", advance: "手动推进", scene: "场景收尾", auto: "自主推进",
-  character_validation: "角色校验", world_validation: "世界校验", queued_rp: "队列处理"};
+  character_validation: "角色校验", world_validation: "世界校验", queued_rp: "队列处理", context_limit: "上下文超限"};
 const serverLogResults = {ok: "完成", error: "失败", running: "调用中", committed: "已入档", rejected: "已拒绝", skipped: "已跳过"};
-const serverLogFields = {world: "存档", job: "回合 ID", profile: "档位", provider: "供应商", model_id: "模型",
+const serverLogFields = {world: "存档", job: "回合 ID", role: "调用阶段", profile: "档位", provider: "供应商", model_id: "模型",
   http_status: "HTTP", seconds: "耗时（秒）", prompt_bytes: "请求上下文（字节）", structured: "程序要求 JSON",
+  input_budget_bytes: "本地输入上限（字节）",
   json_mode: "发送了 JSON 模式参数", output_limit: "输出上限", finish: "结束原因", reply_chars: "正文长度（字符）",
   json: "JSON", normalized: "整理过格式", fields: "识别字段", extra_fields: "其他字段数",
   line: "错误行", column: "错误列", problem: "解析提示", validation: "校验", exception: "错误类型",
@@ -1787,16 +1948,1327 @@ function renderTrace(save, turns) {
   $("story-debug-list").replaceChildren(...rows);
 }
 
-let publicProfileEdited = false;
-$("draft-public-profile").addEventListener("input", () => { publicProfileEdited = true; });
+let draftKind = "";
+let draftInitial = null;
 
-async function loadDraft() {
-  const kind = $("draft-kind").value;
+function draftFields() {
+  return {text: $("draft-text").value, public_profile: Object.fromEntries(Object.keys(publicFields)
+    .map(name => [name, $("draft-public-" + name).value.trim()]))};
+}
+
+async function loadDraft(kind = $("draft-kind").value) {
   const data = await api("draft?kind=" + kind);
+  draftKind = kind;
   $("draft-text").value = data.text;
   $("draft-public-profile").hidden = kind !== "character";
   for (const name of Object.keys(publicFields)) $("draft-public-" + name).value = data.public_profile?.[name] ?? "";
-  publicProfileEdited = false;
+  draftInitial = draftFields();
+  draftSave.reset();
+}
+
+function autoSave(formId, statusId, snapshot, persist) {
+  const form = $(formId);
+  const status = $(statusId);
+  let timer;
+  let running;
+  let composing = false;
+  let failed = false;
+  let revision = 0;
+
+  function feedback(text, error = false) {
+    status.hidden = !text;
+    status.textContent = text;
+    status.classList.toggle("pending-error", error);
+    failed = error;
+  }
+
+  async function save() {
+    let saved = false;
+    try {
+      let draft;
+      while (!composing && (draft = snapshot())) {
+        const submitted = revision;
+        feedback("正在保存…");
+        try {
+          await persist(draft);
+        } catch (error) {
+          if (submitted !== revision) continue;
+          throw error;
+        }
+        saved = true;
+      }
+      if (saved) feedback("已自动保存");
+      else if (!composing && failed) feedback("");
+      return !composing;
+    } catch (error) {
+      feedback(error.message + " · 修改仍在此页", true);
+      return false;
+    }
+  }
+
+  function flush() {
+    window.clearTimeout(timer);
+    if (!running) running = save().finally(() => { running = null; });
+    return running;
+  }
+
+  function schedule(delay = 650, changed = true) {
+    if (changed) revision++;
+    window.clearTimeout(timer);
+    if (!composing) timer = window.setTimeout(flush, delay);
+  }
+
+  form.addEventListener("compositionstart", () => { composing = true; });
+  form.addEventListener("compositionend", () => { composing = false; schedule(); });
+  form.addEventListener("input", event => { if (!event.isComposing) schedule(); });
+  form.addEventListener("change", () => schedule(0));
+  form.addEventListener("focusout", () => schedule(0, false));
+  return {flush, schedule, reset: () => { window.clearTimeout(timer); feedback(""); }};
+}
+
+const draftSave = autoSave("draft-form", "draft-save-status", () => {
+  if (!draftInitial) return null;
+  const fields = draftFields();
+  const profileChanged = draftKind === "character"
+    && JSON.stringify(fields.public_profile) !== JSON.stringify(draftInitial.public_profile);
+  return fields.text !== draftInitial.text || profileChanged ? {kind: draftKind, fields, profileChanged} : null;
+}, async ({kind, fields, profileChanged}) => {
+  const body = {kind, text: fields.text, ...(profileChanged && {public_profile: fields.public_profile})};
+  const saved = await api("draft", body, {preserveDraft: true});
+  const editor = $("draft-text");
+  const current = draftFields();
+  draftInitial = {...fields, text: saved.text};
+  if (current.text === fields.text) editor.value = saved.text;
+  if (!profileChanged && kind === "character" && fields.text === current.text) {
+    const latest = await api("draft?kind=character", undefined, {preserveDraft: true});
+    for (const name of Object.keys(publicFields)) {
+      const input = $("draft-public-" + name);
+      const value = latest.public_profile?.[name] ?? "";
+      if (input.value.trim() === fields.public_profile[name]) input.value = value;
+      draftInitial.public_profile[name] = value;
+    }
+  }
+});
+
+let library = null;
+let cardKind = "self";
+let cardId = null;
+let cardInitial = null;
+let cardTab = "detail";
+let moduleId = null;
+let moduleInitial = null;
+let moduleCast = [];
+let moduleItems = [];
+let modulePlaces = [];
+let moduleDeletedItems = new Set();
+
+const currentModule = () => library?.modules.find(module => module.id === moduleId);
+const cardRecords = () => cardKind === "self" ? library.personas : library.characters;
+const currentCard = () => cardRecords().find(card => card.id === cardId);
+const cardFieldNames = () => cardKind === "self" ? personaFields : extendedCardFields;
+
+function cardReference(card, kind) {
+  return kind === "self" ? "persona-" + card.id : card.id;
+}
+
+function moduleReferenceIds(module) {
+  return new Set([module.player_card_id, ...module.cast.map(slot => slot.card_id)].filter(Boolean));
+}
+
+function moduleCardOptions() {
+  const records = new Map([
+    ...library.personas.map(card => [cardReference(card, "self"), card]),
+    ...library.characters.map(card => [card.id, card]),
+  ]);
+  return library.card_options.map(option => {
+    const card = records.get(option.id);
+    return card ? {...option, name: card.name, nickname: card.nickname} : option;
+  });
+}
+
+function moduleCardChoice(card) {
+  const label = card.kind === "self" ? "玩家自设" : "模组角色";
+  return new Option(cardLabel(card) + " · " + (card.builtin ? "范例卡" : label), card.id);
+}
+
+async function loadLibrary() {
+  library = await api("library");
+  state.personas = [...library.personas];
+}
+
+async function ensureLibrary() {
+  if (library) return;
+  await loadLibrary();
+  editCard(library.personas[0]?.id ?? null);
+  editModule(library.modules[0]?.id);
+}
+
+function authorListItem(label, detail, selected, choose) {
+  const entry = element("li");
+  const button = element("button", label);
+  button.type = "button";
+  button.setAttribute("aria-current", String(selected));
+  if (detail) button.append(element("small", detail));
+  button.addEventListener("click", choose);
+  entry.append(button);
+  return entry;
+}
+
+function renderCardPicker() {
+  const npc = cardKind === "npc";
+  const filter = $("card-module-filter");
+  const selectedModule = library.modules.find(module => module.id === filter.value);
+  filter.replaceChildren(new Option("全部角色卡", ""), ...library.modules.map(module => new Option(module.manifest.name, module.id)));
+  filter.value = selectedModule?.id ?? "";
+  filter.dataset.selected = filter.value;
+  const linked = selectedModule ? moduleReferenceIds(selectedModule) : null;
+  const cards = cardRecords().filter(card => !linked || linked.has(cardReference(card, cardKind)));
+  for (const kind of ["self", "npc"]) {
+    const active = cardKind === kind;
+    $(kind + "-cards-tab").classList.toggle("active", active);
+    $(kind + "-cards-tab").setAttribute("aria-pressed", String(active));
+  }
+  $("card-filter").hidden = false;
+  $("card-module-cast").hidden = !linked;
+  $("card-import").hidden = !npc;
+  const list = cards.map(card => authorListItem(cardLabel(card), [card.builtin && "范例卡", card.identity].filter(Boolean).join(" · "),
+    card.id === cardId, () => {
+      if (card.id !== cardId) operation(null, async () => { if (await leaveCard()) editCard(card.id); });
+    }));
+  if (cardId === "") list.unshift(authorListItem("新卡片", "", true, () => $("card-form").elements.namedItem("name").focus()));
+  $("card-list").replaceChildren(...list);
+  $("card-empty").textContent = linked ? "这个模组没有引用这类人设卡。" : "这里还没有卡片。";
+  $("card-empty").hidden = Boolean(list.length);
+  return cards;
+}
+
+function editCard(id) {
+  if (id !== cardId) $("card-asset-form").reset();
+  cardId = id;
+  const card = currentCard();
+  const npc = cardKind === "npc";
+  const builtin = Boolean(card?.builtin);
+  const form = $("card-form");
+  form.reset();
+  for (const field of personaFields) form.elements.namedItem(field).value = card?.[field] ?? "";
+  for (const field of addressFields) form.elements.namedItem(field).value = card?.[field] ?? "";
+  form.elements.namedItem("player_relationship").value = card?.player_relationship ?? "";
+  for (const field of ["appearance", "personality", "background"]) form.elements.namedItem(field).maxLength = npc ? 16000 : 4000;
+  form.elements.namedItem("speech_style").value = card?.template?.speech_style ?? "";
+  $("card-communication").value = card?.template?.life_form?.communication?.join("\n") ?? "";
+  renderCustomFields(card?.custom_fields ?? [], builtin);
+  cardInitial = cardSnapshot();
+  $("card-editor").hidden = !card && id !== "";
+  $("card-editor-title").textContent = card ? cardLabel(card) : (npc ? "新建角色卡" : "新建自设卡");
+  $("card-builtin").hidden = !builtin;
+  for (const field of $("card-fields").querySelectorAll("input,textarea")) field.readOnly = builtin;
+  $("card-communication-field").hidden = !npc;
+  $("card-speech-field").hidden = !npc;
+  $("card-player-relationship-field").hidden = !npc;
+  $("card-player-address-field").hidden = !npc;
+  $("card-player-calls-field").hidden = !npc;
+  $("card-create").hidden = id !== "";
+  $("card-copy").hidden = !card;
+  $("card-export").hidden = !npc || !card;
+  $("card-delete").hidden = !card || builtin;
+  const usedBy = card ? library.modules.filter(module => moduleReferenceIds(module).has(cardReference(card, cardKind))) : [];
+  $("card-references").hidden = !usedBy.length;
+  $("card-references").textContent = usedBy.length ? "模组引用 · " + usedBy.map(module => module.manifest.name).join("、") : "";
+  showCardTab(id === "" ? "detail" : cardTab);
+  renderCardAssets(card);
+  cardSave.reset();
+  renderCardPicker();
+}
+
+const cardAssetRoles = {reference: "参考图", portrait: "立绘", other: "其他素材"};
+const cardAssetLimit = 12;
+const cardAssetSize = 8 * 1024 * 1024;
+
+function showCardTab(tab) {
+  hideHint();
+  cardTab = tab;
+  const assets = tab === "assets";
+  $("card-form").hidden = assets;
+  $("card-assets-panel").hidden = !assets;
+  for (const mode of ["detail", "assets"]) {
+    const button = $("card-" + mode + "-tab");
+    button.classList.toggle("active", mode === tab);
+    button.setAttribute("aria-pressed", String(mode === tab));
+  }
+}
+
+function cardAssetUrl(card, asset) {
+  return "/api/card-asset?" + new URLSearchParams({kind: cardKind, card: card.id, asset: asset.id});
+}
+
+function previewCardAsset(card, asset) {
+  $("card-asset-preview-title").textContent = asset.filename;
+  $("card-asset-preview-meta").textContent = cardAssetRoles[asset.role] + " · " + asset.width + " × " + asset.height;
+  const image = $("card-asset-preview-image");
+  image.alt = asset.filename;
+  image.src = cardAssetUrl(card, asset);
+  $("card-asset-preview").showModal();
+}
+
+function cardAssetItem(card, asset) {
+  const item = element("li", "", "card-asset");
+  const preview = element("button", "", "card-asset-thumb");
+  preview.type = "button";
+  const image = element("img");
+  image.alt = "";
+  image.loading = "lazy";
+  image.src = cardAssetUrl(card, asset);
+  preview.append(image, element("span", asset.filename));
+  preview.setAttribute("aria-label", "预览 " + asset.filename);
+  preview.addEventListener("click", () => previewCardAsset(card, asset));
+  const remove = element("button", "删除", "quiet author-remove");
+  remove.type = "button";
+  remove.setAttribute("aria-label", "删除 " + asset.filename);
+  remove.addEventListener("click", () => operation(remove, async () => {
+    if (!window.confirm("删除图片「" + asset.filename + "」？")) return;
+    const {assets} = await api("card-asset-delete", {kind: cardKind, card: card.id, asset: asset.id});
+    card.assets = assets;
+    renderCardAssets(card);
+    $("card-assets-tab").focus({preventScroll: true});
+  }));
+  item.append(preview, remove);
+  return item;
+}
+
+function renderCardAssets(card) {
+  const assets = card?.assets ?? [];
+  const status = $("card-assets-status");
+  const full = assets.length >= cardAssetLimit;
+  status.textContent = !card ? "先在「资料」页保存卡片，即可上传图片。"
+    : full ? "已满 12 张。删除图片后可继续上传。"
+    : assets.length ? "" : "还没有图片素材。";
+  status.hidden = !status.textContent;
+  $("card-asset-form").hidden = !card || full;
+  const groups = Object.entries(cardAssetRoles).flatMap(([role, label]) => {
+    const matches = assets.filter(asset => asset.role === role);
+    if (!matches.length) return [];
+    const section = element("section", "", "card-asset-group");
+    const list = element("ul", "", "card-asset-grid");
+    list.append(...matches.map(asset => cardAssetItem(card, asset)));
+    section.append(element("h4", label), list);
+    return [section];
+  });
+  $("card-asset-list").replaceChildren(...groups);
+}
+
+const customFieldLimit = 12;
+
+function readCustomFields() {
+  return Array.from($("card-custom-list").children, row => ({
+    label: row.querySelector("input").value.trim(),
+    value: row.querySelector("textarea").value.trim(),
+  }));
+}
+
+function incompleteCustomFields(fields = []) {
+  return fields.some(field => !field.label || !field.value);
+}
+
+function updateCustomFields() {
+  $("card-custom-status").hidden = !incompleteCustomFields(readCustomFields());
+  $("card-custom-add").disabled = $("card-custom-list").children.length >= customFieldLimit;
+}
+
+function customFieldRow(field, readOnly) {
+  const row = element("div", "", "card-custom-row");
+  const name = element("label", "字段名");
+  const input = element("input");
+  input.type = "text";
+  input.placeholder = "例如，对布偶猫的态度";
+  input.maxLength = 40;
+  input.value = field.label;
+  input.readOnly = readOnly;
+  name.append(input);
+  const content = element("label", "内容");
+  const textarea = element("textarea");
+  textarea.rows = 2;
+  textarea.maxLength = 600;
+  textarea.value = field.value;
+  textarea.readOnly = readOnly;
+  content.append(textarea);
+  const remove = element("button", "移除", "quiet author-remove");
+  remove.type = "button";
+  remove.hidden = readOnly;
+  remove.addEventListener("click", () => {
+    row.remove();
+    updateCustomFields();
+    cardSave.schedule(0);
+    $("card-custom-add").focus();
+  });
+  row.append(name, content, remove);
+  return row;
+}
+
+function renderCustomFields(fields, readOnly) {
+  $("card-custom-list").replaceChildren(...fields.map(field => customFieldRow(field, readOnly)));
+  $("card-custom-add").hidden = readOnly;
+  updateCustomFields();
+}
+
+function checkCustomFields() {
+  if (!incompleteCustomFields(readCustomFields())) return true;
+  $("card-custom-fields").open = true;
+  $("card-custom-list").querySelector(".card-custom-row input:placeholder-shown")?.focus();
+  return false;
+}
+
+function cardSnapshot() {
+  return {...readCardFields($("card-form"), cardFieldNames()), custom_fields: readCustomFields()};
+}
+
+function cardEdits() {
+  if (cardId === null) return {};
+  return Object.fromEntries(Object.entries(cardSnapshot())
+    .filter(([field, value]) => field === "custom_fields"
+      ? JSON.stringify(value) !== JSON.stringify(cardInitial[field]) : value !== cardInitial[field]));
+}
+
+function cardPayload(fields) {
+  const payload = {...fields};
+  if (Object.hasOwn(payload, "communication")) {
+    const lines = payload.communication.split(/\r?\n/).map(value => value.trim()).filter(Boolean);
+    payload.communication = lines.length ? lines : null;
+  }
+  return payload;
+}
+
+const cardSave = autoSave("card-form", "card-save-status", () => {
+  if (!cardId || currentCard()?.builtin) return null;
+  const fields = cardEdits();
+  if (incompleteCustomFields(fields.custom_fields)) delete fields.custom_fields;
+  return Object.keys(fields).length ? fields : null;
+}, async fields => {
+  const form = $("card-form");
+  if (!form.elements.namedItem("name").value.trim()) throw new Error("请填写名字");
+  const card = currentCard();
+  const kind = cardKind;
+  const saved = await api(kind === "self" ? "personas" : "character-cards",
+    {id: card.id, ...cardPayload(fields)}, {preserveDraft: true});
+  if (currentCard() !== card) return;
+  Object.assign(card, {...saved, assets: card.assets ?? saved.assets});
+  if (kind === "self") state.personas = [...library.personas];
+  Object.assign(cardInitial, fields);
+  $("card-editor-title").textContent = cardLabel(card);
+  renderCardPicker();
+  renderModuleCast();
+});
+
+async function leaveCard() {
+  const saved = await cardSave.flush();
+  if (saved && !Object.keys(cardEdits()).length) return true;
+  return window.confirm("放弃这张卡片尚未保存的修改？");
+}
+
+async function showCardGroup(kind, module = "", id = "") {
+  if (!await leaveCard()) return;
+  cardKind = kind;
+  $("card-module-filter").value = module;
+  const cards = renderCardPicker();
+  editCard(cards.find(card => card.id === id)?.id ?? cards[0]?.id ?? null);
+  show("cards");
+}
+
+
+const guideSteps = ["idea", "detail", "preview"];
+const guideLabels = {name: "名字", nickname: "昵称", gender: "性别", identity: "身份", species: "种族",
+  appearance: "外貌", personality: "性格", background: "背景", player_relationship: "与玩家的初始关系",
+  player_address: "角色称呼玩家", player_calls_character: "玩家称呼角色", speech_style: "说话方式", communication: "沟通方式"};
+const guideDetails = ["name", "identity", "temperament", "motivation", "relationships", "tone"];
+let guideStep = 0;
+let guideStarted = false;
+let guidePreview = null;
+let guideGenerating = false;
+
+function guideInputs() {
+  return {
+    kind: $("card-guide-kind").value,
+    module: $("card-guide-module").value,
+    idea: $("card-guide-idea").value.trim(),
+    details: Object.fromEntries(guideDetails.map(field => [field, $("card-guide-" + field).value.trim()])),
+  };
+}
+
+function guideStatus(text = "", error = false) {
+  const status = $("card-guide-status");
+  status.hidden = !text;
+  status.textContent = text;
+  status.classList.toggle("pending-error", error);
+}
+
+function showGuideStep(index) {
+  guideStep = index;
+  for (const [i, step] of guideSteps.entries()) $("card-guide-" + step + "-step").hidden = i !== index;
+  for (const [i, step] of Array.from($("card-guide").querySelectorAll(".card-guide-steps li")).entries()) {
+    if (i === index) step.setAttribute("aria-current", "step");
+    else step.removeAttribute("aria-current");
+  }
+  $("card-guide-back").hidden = index === 0;
+  $("card-guide-next").textContent = ["下一步", "手动整理", "带入新卡"][index];
+  guideStatus();
+  $("card-guide").scrollTop = 0;
+  const pane = $("card-guide-" + guideSteps[index] + "-step");
+  pane.tabIndex = -1;
+  pane.focus({preventScroll: true});
+}
+
+function readGuidePreview() {
+  return readCardFields($("card-guide-form"), Object.keys(guidePreview.fields));
+}
+
+function canReplaceGuidePreview() {
+  return !guidePreview || JSON.stringify(readGuidePreview()) === JSON.stringify(guidePreview.fields)
+    || window.confirm("要用新草稿替换你已经修改过的预览吗？");
+}
+
+function showGuidePreview(input, draft) {
+  const keys = (input.kind === "self" ? personaFields : extendedCardFields).filter(key => key !== "notes");
+  const form = $("card-form");
+  const fields = {};
+  const items = keys.map(key => {
+    const original = form.elements.namedItem(key);
+    const multiline = original.tagName === "TEXTAREA";
+    const field = element(multiline ? "textarea" : "input");
+    field.name = key;
+    if (multiline) field.rows = 2;
+    else field.type = "text";
+    const long = ["appearance", "personality", "background"].includes(key);
+    const limit = long ? (input.kind === "self" ? 4000 : 16000) : original.maxLength;
+    if (limit > 0) field.maxLength = limit;
+    const value = draft[key];
+    field.value = key === "communication" && Array.isArray(value) ? value.join("\n") : typeof value === "string" ? value : "";
+    fields[key] = field.value.trim();
+    const label = element("label", guideLabels[key], multiline || key === "identity" ? "wide" : "");
+    label.append(field);
+    return label;
+  });
+  guidePreview = {key: JSON.stringify(input), kind: input.kind, fields};
+  $("card-guide-preview-fields").replaceChildren(...items);
+  showGuideStep(2);
+}
+
+function manualGuideDraft({kind, idea, details}) {
+  const {name, identity, temperament, motivation, relationships, tone} = details;
+  const personality = [temperament, motivation && "动机与矛盾：" + motivation, kind === "self" && tone && "说话方式：" + tone];
+  const background = [idea, kind === "self" && relationships && "与他人的关系：" + relationships];
+  return {name, identity, personality: personality.filter(Boolean).join("\n\n"), background: background.filter(Boolean).join("\n\n"),
+    ...(kind === "npc" && {player_relationship: relationships, speech_style: tone})};
+}
+
+click("card-guide-open", () => {
+  const dialog = $("card-guide");
+  const picker = $("card-guide-module");
+  const selected = guideStarted ? picker.value : $("card-module-filter").value;
+  picker.replaceChildren(new Option("不指定模组", ""), ...library.modules.map(module =>
+    new Option(module.manifest.name + (module.builtin ? " · 范例模组" : ""), module.id)));
+  if ([...picker.options].some(option => option.value === selected)) picker.value = selected;
+  if (!guideStarted) {
+    $("card-guide-kind").value = cardKind;
+    guideStarted = true;
+  }
+  dialog.showModal();
+  showGuideStep(guideStep);
+});
+
+bindHint($("card-guide-module-info"), () => [
+  "参考模组提供给 AI 拟稿。创建卡片后，可在模组里选择使用哪张卡。",
+  library?.modules.find(module => module.id === $("card-guide-module").value)?.manifest.description,
+].filter(Boolean));
+
+$("card-guide-ai").addEventListener("toggle", async event => {
+  if (!event.currentTarget.open) return;
+  try {
+    const settings = await api("models", undefined, {preserveDraft: true});
+    const picker = $("card-guide-profile");
+    modelOptions(picker, picker.value, true, settings);
+  } catch (error) {
+    guideStatus(error.message, true);
+  }
+});
+
+$("card-guide").addEventListener("cancel", event => {
+  if (guideGenerating) event.preventDefault();
+});
+click("card-guide-close", () => $("card-guide").close());
+click("card-guide-back", () => showGuideStep(Math.max(0, guideStep - 1)));
+
+click("card-guide-generate", async () => {
+  const input = guideInputs();
+  if (!input.idea && !Object.values(input.details).some(Boolean)) {
+    guideStatus("先写一点角色想法，再请 AI 拟稿。", true);
+    return;
+  }
+  if (!canReplaceGuidePreview()) return;
+  const profile = $("card-guide-profile").value;
+  if (!consent([profile], "AI 拟稿可能调用真实模型并产生费用。")) return;
+  const pane = $("card-guide-detail-step");
+  const buttons = ["next", "back", "close"].map(id => $("card-guide-" + id));
+  guideGenerating = true;
+  pane.inert = true;
+  for (const button of buttons) button.disabled = true;
+  guideStatus("正在拟稿…");
+  try {
+    const body = {...input, profile, consent: true, job: crypto.randomUUID()};
+    if (!body.module) delete body.module;
+    const {fields} = await api("character-draft", body, {preserveDraft: true});
+    showGuidePreview(input, fields);
+  } catch (error) {
+    guideStatus(error.message, true);
+  } finally {
+    pane.inert = false;
+    guideGenerating = false;
+    for (const button of buttons) button.disabled = false;
+  }
+});
+
+submit("card-guide-form", async () => {
+  if (guideStep === 0) {
+    showGuideStep(1);
+  } else if (guideStep === 1) {
+    const input = guideInputs();
+    if (guidePreview?.key === JSON.stringify(input)) showGuideStep(2);
+    else if (canReplaceGuidePreview()) showGuidePreview(input, manualGuideDraft(input));
+  } else {
+    if (!await leaveCard()) return;
+    const fields = readGuidePreview();
+    if (cardKind !== guidePreview.kind) $("card-module-filter").value = "";
+    cardKind = guidePreview.kind;
+    editCard("");
+    const form = $("card-form");
+    for (const [name, value] of Object.entries(fields)) form.elements.namedItem(name).value = value;
+    $("card-guide").close();
+    $("card-guide-form").reset();
+    $("card-guide-ai").open = false;
+    $("card-guide-preview-fields").replaceChildren();
+    guideStarted = false;
+    guidePreview = null;
+    guideStep = 0;
+    form.elements.namedItem("name").focus();
+  }
+});
+
+
+function renderModulePicker() {
+  $("module-list").replaceChildren(...library.modules.map(module => authorListItem(module.manifest.name,
+    module.builtin ? "范例模组" : "", module.id === moduleId, () => {
+      if (module.id !== moduleId) operation(null, async () => { if (await leaveModule()) editModule(module.id); });
+    })));
+}
+
+const moduleWorldFields = ["premise", "era", "culture", "technology_and_magic", "atmosphere"];
+const moduleFields = ["name", "description", "opening", "text", "time", "player-card", "opening-location",
+  ...moduleWorldFields, "tendencies", "visual_style"];
+const moduleInput = field => $("module-" + field.replaceAll("_", "-"));
+
+function readModuleFields() {
+  return Object.fromEntries(moduleFields.map(field => [field, moduleInput(field).value]));
+}
+
+function moduleViewFields(module) {
+  return {name: module.manifest.name, description: module.manifest.description ?? "", opening: module.opening ?? "",
+    time: module.time_mode ?? "", text: module.text, "player-card": module.player_card_id ?? "",
+    "opening-location": module.opening_location_id ?? "",
+    ...Object.fromEntries(moduleWorldFields.map(field => [field, module.world?.[field] ?? ""])),
+    tendencies: (module.tendencies ?? []).join("\n"), visual_style: module.visual_style ?? ""};
+}
+
+function editModule(id) {
+  moduleId = id;
+  const module = currentModule();
+  $("module-editor").hidden = !module;
+  renderModulePicker();
+  if (!module) return;
+  $("module-editor-title").textContent = module.manifest.name;
+  renderModulePlayerCard(module.player_card_id ?? "");
+  renderModuleLocation(module.opening_location_id ?? "");
+  for (const [field, value] of Object.entries(moduleViewFields(module))) {
+    const input = moduleInput(field);
+    input.value = value;
+    if (input.matches("input, textarea")) input.readOnly = module.builtin;
+  }
+  $("module-builtin").hidden = !module.builtin;
+  $("module-time").disabled = module.builtin;
+  $("module-player-card").disabled = module.builtin;
+  $("module-opening-location").disabled = module.builtin;
+  $("module-new-location").hidden = module.builtin;
+  $("module-new-location-name").value = "";
+  $("module-location-make-opening").checked = false;
+  $("module-resident-name").value = "";
+  $("module-delete").hidden = module.builtin;
+  $("module-cast-browse").textContent = module.builtin ? "查看范例角色卡" : "查看阵容人设卡";
+  moduleCast = module.cast.map(slot => ({...slot}));
+  moduleItems = module.items.map(item => ({...item}));
+  modulePlaces = copyModulePlaces(module);
+  moduleDeletedItems = new Set();
+  moduleInitial = readModuleFields();
+  moduleSave.reset();
+  renderModuleCast();
+  renderModuleItems();
+  renderModulePlaces();
+  renderModuleResidents();
+}
+
+function moduleItemValues() {
+  return moduleItems.map(item => ({...item, name: item.name.trim()}));
+}
+
+function itemSignature(items) {
+  return JSON.stringify(items.map(({id, name, held, location_id, quantity}) => [id, name, held, location_id, quantity]));
+}
+
+function copyModulePlaces(module) {
+  return module.location_entries.map(place => ({...place, links: place.links.map(link => ({...link}))}));
+}
+
+function moduleLocationUpdates(module) {
+  const original = new Map(module.location_entries.map(place => [place.id, place]));
+  return modulePlaces.flatMap(place => {
+    const before = original.get(place.id);
+    if (!before) return [];
+    const change = {id: place.id};
+    if (place.description.trim() !== before.description.trim()) change.description = place.description.trim();
+    if (JSON.stringify(place.links) !== JSON.stringify(before.links)) change.links = place.links.map(link => ({...link}));
+    return Object.keys(change).length > 1 ? [change] : [];
+  });
+}
+
+function pendingModuleEdit() {
+  const module = currentModule();
+  if (!module || module.builtin) return null;
+  const current = readModuleFields();
+  const fields = Object.fromEntries(Object.entries(current).filter(([name, value]) => value !== moduleInitial[name]));
+  const castChanged = moduleCast.length !== module.cast.length || moduleCast.some((slot, index) =>
+    ["actor_id", "card_id", "location_id"].some(key => slot[key] !== module.cast[index]?.[key]));
+  const items = moduleItemValues();
+  const itemsChanged = itemSignature(items) !== itemSignature(module.items);
+  const deletedItems = [...moduleDeletedItems];
+  const locations = moduleLocationUpdates(module);
+  return Object.keys(fields).length || castChanged || itemsChanged || deletedItems.length || locations.length
+    ? {current, fields, castChanged, items, itemsChanged, deletedItems, locations} : null;
+}
+
+const moduleSave = autoSave("module-form", "module-save-status", pendingModuleEdit, async ({current, fields, castChanged, items, itemsChanged, deletedItems, locations}) => {
+  const module = currentModule();
+  if (!current.name.trim() || !current.opening.trim()) throw new Error("请填写模组名称和开场正文");
+  if (moduleCast.some(slot => !slot.card_id)) throw new Error("请选择新增角色卡，或移除空行");
+  if (items.some(item => !item.name)) throw new Error("请填写新增物品名称，或移出空行");
+  if (items.some(({held, location_id, quantity}) => !Number.isInteger(held) || held < 0 || held > 999
+      || (location_id && (!Number.isInteger(quantity) || quantity < 1 || quantity > 999)))) {
+    throw new Error("背包数量可填 0–999。选择摆放地点时，摆放数量需要 1–999");
+  }
+  const slots = [...moduleCast];
+  const placesAtSubmit = JSON.stringify(modulePlaces);
+  const payload = {id: module.id, ...fields};
+  if (Object.hasOwn(fields, "tendencies")) {
+    payload.tendencies = fields.tendencies.split("\n").map(line => line.trim()).filter(Boolean);
+  }
+  if (Object.hasOwn(payload, "time")) {
+    payload.time_mode = payload.time || null;
+    delete payload.time;
+  }
+  if (Object.hasOwn(payload, "player-card")) {
+    payload.player_card_id = payload["player-card"] || null;
+    delete payload["player-card"];
+  }
+  if (Object.hasOwn(payload, "opening-location")) {
+    payload.opening_location_id = payload["opening-location"] || null;
+    delete payload["opening-location"];
+  }
+  if (castChanged) payload.cast = slots.map(slot => ({...slot}));
+  if (itemsChanged) payload.initial_items = items;
+  if (deletedItems.length) payload.deleted_item_ids = deletedItems;
+  if (locations.length) payload.location_updates = locations;
+  const saved = await api("modules", payload, {preserveDraft: true});
+  if (currentModule() !== module) return;
+  const itemsEditedWhileSaving = itemSignature(moduleItemValues()) !== itemSignature(items);
+  for (const id of deletedItems) moduleDeletedItems.delete(id);
+  Object.assign(module, saved);
+  if (castChanged) saved.cast.forEach((slot, index) => {
+    const draft = slots[index];
+    if (draft) {
+      draft.actor_id = slot.actor_id;
+      if (draft.location_id === payload.cast[index].location_id) draft.location_id = slot.location_id;
+    }
+  });
+  const normalized = moduleViewFields(saved);
+  for (const [field, value] of Object.entries(normalized)) {
+    const input = moduleInput(field);
+    if (field === "opening-location" && fields.text !== undefined) {
+      renderModuleLocation(input.value === current[field] ? value : input.value);
+      continue;
+    }
+    if (input.value !== current[field] || input.value === value) continue;
+    if (document.activeElement === input && Object.hasOwn(fields, field)) normalized[field] = current[field];
+    else input.value = value;
+  }
+  moduleInitial = normalized;
+  $("module-editor-title").textContent = saved.manifest.name;
+  const demo = state.demos.findIndex(entry => entry.mod_id === saved.id);
+  if (demo !== -1) state.demos[demo] = {...state.demos[demo], ...saved.manifest, player_card_id: saved.player_card_id};
+  renderModulePicker();
+  renderCardPicker();
+  if (fields.text !== undefined) {
+    renderModuleCast();
+    renderModuleResidents();
+    if (JSON.stringify(modulePlaces) === placesAtSubmit) {
+      modulePlaces = copyModulePlaces(saved);
+      renderModulePlaces();
+    }
+  }
+  if (!itemsEditedWhileSaving && (fields.text !== undefined
+      || itemSignature(moduleItemValues()) !== itemSignature(saved.items))) {
+    moduleItems = saved.items.map(item => ({...item}));
+    renderModuleItems();
+  }
+});
+
+async function leaveModule() {
+  return await moduleSave.flush() || window.confirm("放弃这个模组尚未保存的修改？");
+}
+
+function updateCastChoices() {
+  const player = $("module-player-card");
+  const cast = new Set(moduleCast.map(slot => slot.card_id).filter(Boolean));
+  for (const option of player.options) option.disabled = cast.has(option.value);
+  for (const [index, input] of [...$("module-cast").querySelectorAll("select[data-card-picker]")].entries()) {
+    const used = new Set(moduleCast.filter((_, other) => other !== index).map(slot => slot.card_id));
+    if (player.value) used.add(player.value);
+    for (const option of input.options) option.disabled = used.has(option.value) && Boolean(option.value);
+  }
+  $("module-cast-add").disabled = moduleCast.length >= Math.min(32, library.card_options.length - Number(Boolean(player.value)));
+}
+
+function renderModulePlayerCard(selected) {
+  const picker = $("module-player-card");
+  picker.replaceChildren(new Option("使用模组原有预设", ""), ...moduleCardOptions().map(moduleCardChoice));
+  picker.value = selected;
+}
+
+function renderModuleLocation(selected) {
+  const picker = $("module-opening-location");
+  picker.replaceChildren(new Option("未指定", ""), ...currentModule().locations.map(site => new Option(site.name, site.id)));
+  picker.value = selected;
+}
+
+async function applyModuleChange(changes) {
+  const module = currentModule();
+  Object.assign(module, await api("modules", {id: module.id, ...changes}, {preserveDraft: true}));
+  editModule(module.id);
+}
+
+function deleteModuleEntry(button, describe, changes) {
+  button.addEventListener("click", () => operation(button, lockAuthoring(async () => {
+    if (!await moduleSave.flush()) return;
+    const prompt = describe(currentModule());
+    if (prompt && window.confirm(prompt)) await applyModuleChange(changes);
+  })));
+}
+
+const moduleRouteKinds = {walk: "普通通路", portal: "传送", pocket: "箱中通道"};
+
+function moduleRouteType(kind, disabled) {
+  const picker = element("select");
+  picker.append(...Object.entries(moduleRouteKinds).map(([value, label]) => new Option(label, value)));
+  picker.value = kind;
+  picker.disabled = disabled;
+  picker.setAttribute("aria-label", "通行方式");
+  return picker;
+}
+
+function renderModulePlaces() {
+  const module = currentModule();
+  const panel = $("module-places");
+  const opened = new Set([...panel.querySelectorAll("details[open]")].map(row => row.dataset.place));
+  const names = new Map(modulePlaces.map(place => [place.id, place.name]));
+  const rows = [];
+  for (const place of modulePlaces) {
+    const row = element("details", "", "module-place");
+    row.dataset.place = place.id;
+    row.open = opened.has(place.id);
+    row.append(element("summary", place.name + (place.public ? "" : " · 隐藏地点")));
+    const body = element("div", "", "module-place-body");
+    const description = element("textarea");
+    description.value = place.description;
+    description.rows = 3;
+    description.maxLength = 2000;
+    description.readOnly = module.builtin;
+    description.addEventListener("input", () => { place.description = description.value; });
+    const label = element("label", "地点描述");
+    label.append(description);
+    body.append(label, element("h3", "从这里出发的路线"));
+    for (const [index, link] of place.links.entries()) {
+      const route = element("div", "", "row module-route-row");
+      const type = moduleRouteType(link.kind, module.builtin);
+      type.addEventListener("change", () => { link.kind = type.value; });
+      const remove = element("button", "移除此方向", "quiet author-remove");
+      remove.type = "button";
+      remove.hidden = module.builtin;
+      remove.addEventListener("click", () => {
+        place.links.splice(index, 1);
+        renderModulePlaces();
+        moduleSave.schedule(0);
+      });
+      route.append(element("span", names.get(link.to) ?? link.to), type, remove);
+      body.append(route);
+    }
+    if (!module.builtin) {
+      const choices = modulePlaces.filter(other => other !== place && !place.links.some(link => link.to === other.id));
+      if (choices.length) {
+        const target = element("select");
+        target.setAttribute("aria-label", "路线目的地");
+        target.append(...choices.map(other => new Option(other.name, other.id)));
+        const type = moduleRouteType("walk", false);
+        const both = element("input");
+        both.type = "checkbox";
+        both.checked = true;
+        const direction = element("label", "", "toggle");
+        direction.append(both, "双向");
+        const add = element("button", "添加路线", "secondary");
+        add.type = "button";
+        add.addEventListener("click", () => {
+          const destination = modulePlaces.find(other => other.id === target.value);
+          place.links.push({to: destination.id, kind: type.value});
+          if (both.checked && !destination.links.some(link => link.to === place.id)) {
+            destination.links.push({to: place.id, kind: type.value});
+          }
+          renderModulePlaces();
+          moduleSave.schedule(0);
+        });
+        const route = element("div", "", "row module-route-row");
+        route.append(target, type, direction, add);
+        body.append(route);
+      }
+      const remove = element("button", "删除地点", "quiet author-remove");
+      remove.type = "button";
+      deleteModuleEntry(remove, current => {
+        const latest = current.location_entries.find(entry => entry.id === place.id);
+        if (!latest) return "";
+        const effects = latest.delete_effects.length ? "\n同时清理相关设置：" + latest.delete_effects.join("、") + "。" : "";
+        return `删除地点「${latest.name}」？${effects}`;
+      }, {deleted_location_id: place.id});
+      body.append(remove);
+    }
+    row.append(body);
+    rows.push(row);
+  }
+  panel.replaceChildren(...rows);
+  $("module-places-empty").hidden = Boolean(rows.length);
+}
+
+function renderModuleResidents() {
+  const module = currentModule();
+  const places = new Map(module.location_entries.map(place => [place.id, place.name]));
+  const rows = module.residents.map(resident => {
+    const row = element("div", "", "module-stored-row");
+    const place = places.get(resident.location_id);
+    row.append(element("span", resident.name + (place ? " · " + place : "")));
+    const remove = element("button", "删除居民", "quiet author-remove");
+    remove.type = "button";
+    remove.hidden = module.builtin;
+    deleteModuleEntry(remove, () => `删除模组居民「${resident.name}」？`, {deleted_resident_id: resident.id});
+    row.append(remove);
+    return row;
+  });
+  $("module-residents").replaceChildren(...rows);
+  $("module-new-resident").hidden = module.builtin;
+  const picker = $("module-resident-place");
+  const selected = picker.value;
+  picker.replaceChildren(new Option("暂不指定", ""), ...module.locations.map(place => new Option(place.name, place.id)));
+  picker.value = module.locations.some(place => place.id === selected) ? selected : "";
+}
+
+function renderModuleItems() {
+  const module = currentModule();
+  const rows = moduleItems.map((item, index) => {
+    const row = element("div", "", "author-item-row");
+    const name = element("input");
+    name.maxLength = 120;
+    name.value = item.name;
+    name.readOnly = module.builtin;
+    name.addEventListener("input", () => { item.name = name.value; });
+    const place = element("select");
+    place.disabled = module.builtin || !item.public;
+    place.append(new Option("不摆放", ""), ...module.locations.map(site => new Option(site.name, site.id)));
+    place.value = item.location_id ?? "";
+    function number(field, minimum) {
+      const input = element("input");
+      input.type = "number";
+      input.min = minimum;
+      input.max = 999;
+      input.value = item[field];
+      input.readOnly = module.builtin;
+      input.addEventListener("input", () => { item[field] = input.valueAsNumber; });
+      return input;
+    }
+    const held = number("held", 0);
+    const quantity = number("quantity", 1);
+    held.disabled = !item.public;
+    quantity.disabled = !item.public || !place.value;
+    place.addEventListener("change", () => {
+      item.location_id = place.value || null;
+      quantity.disabled = !place.value;
+      item.quantity = place.value ? item.quantity || 1 : 0;
+      quantity.value = item.quantity;
+    });
+    const remove = element("button", "删除", "quiet author-remove");
+    remove.type = "button";
+    remove.hidden = module.builtin;
+    remove.addEventListener("click", () => {
+      const exists = currentModule().items.some(saved => saved.id === item.id);
+      if ((exists || item.name.trim()) && !window.confirm(`删除物品「${item.name.trim() || "未命名物品"}」？`)) return;
+      moduleDeletedItems.add(item.id);
+      moduleItems.splice(index, 1);
+      renderModuleItems();
+      moduleSave.schedule(0);
+    });
+    for (const [caption, input] of [["物品名称", name], ["背包数量", held], ["摆放地点", place], ["摆放数量", quantity]]) {
+      const label = element("label", caption);
+      label.append(input);
+      row.append(label);
+    }
+    row.append(remove);
+    return row;
+  });
+  $("module-items").replaceChildren(...rows);
+  $("module-items-empty").hidden = Boolean(rows.length);
+  $("module-item-add").hidden = module.builtin;
+}
+
+function renderModuleCast() {
+  const module = currentModule();
+  if (!module) return;
+  const cards = moduleCardOptions();
+  renderModulePlayerCard($("module-player-card").value);
+  const rows = moduleCast.map((slot, index) => {
+    const row = element("div", "", "author-cast-row");
+    const card = element("label", "角色卡");
+    const picker = element("select");
+    picker.dataset.cardPicker = "";
+    picker.required = true;
+    picker.disabled = module.builtin;
+    picker.append(new Option("选择角色卡", ""), ...cards.map(moduleCardChoice));
+    picker.value = slot.card_id;
+    picker.addEventListener("change", () => {
+      slot.card_id = picker.value;
+      updateCastChoices();
+    });
+    card.append(picker);
+    const location = element("label", "初始地点");
+    const locationPicker = element("select");
+    locationPicker.disabled = module.builtin;
+    locationPicker.append(new Option("模组开场地点", ""),
+      ...(module.locations ?? []).map(site => new Option(site.name, site.id)));
+    locationPicker.value = slot.location_id ?? "";
+    locationPicker.addEventListener("change", () => { slot.location_id = locationPicker.value || null; });
+    location.append(locationPicker);
+    const remove = element("button", "移除", "quiet author-remove");
+    remove.type = "button";
+    remove.hidden = module.builtin;
+    remove.setAttribute("aria-label", "移除此角色引用");
+    remove.addEventListener("click", () => {
+      moduleCast.splice(index, 1);
+      renderModuleCast();
+      moduleSave.schedule(0);
+    });
+    row.append(card, location, remove);
+    return row;
+  });
+  $("module-cast").replaceChildren(...rows);
+  $("module-cast-empty").hidden = Boolean(rows.length);
+  $("module-cast-add").hidden = module.builtin;
+  updateCastChoices();
+}
+
+async function refreshCardAfterChange(id) {
+  await loadLibrary();
+  $("card-module-filter").value = "";
+  editCard(id ?? cardRecords()[0]?.id ?? null);
+  renderModuleCast();
+}
+
+async function refreshModuleAfterChange(id) {
+  await loadLibrary();
+  await refreshList();
+  editModule(id ?? library.modules[0]?.id);
+  renderCardPicker();
+}
+
+function lockAuthoring(action) {
+  return async (...args) => {
+    const forms = ["card-form", "module-form", "draft-form"].map($);
+    for (const form of forms) form.inert = true;
+    try {
+      await action(...args);
+    } finally {
+      for (const form of forms) form.inert = false;
+    }
+  };
+}
+
+function downloadLibraryJSON(data, name) {
+  const blob = new Blob([JSON.stringify(data, null, 2) + "\n"], {type: "application/json"});
+  const link = element("a");
+  const url = URL.createObjectURL(blob);
+  link.href = url;
+  link.download = name + ".json";
+  link.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function bindLibraryImport(kind, leave) {
+  const input = $(kind + "-file");
+  $(kind + "-import").addEventListener("click", () => {
+    if (!state.busy) input.click();
+  });
+  input.addEventListener("change", () => {
+    const file = input.files[0];
+    input.value = "";
+    if (!file) return;
+    operation(null, lockAuthoring(async () => {
+      if (!await leave()) return;
+      if (file.size > 2 * 1024 * 1024 - 16) throw new Error("文件超过 2 MiB。");
+      let data;
+      try {
+        data = JSON.parse(await file.text());
+      } catch (error) {
+        if (error instanceof SyntaxError) throw new Error("无法读取 JSON，请检查文件格式。");
+        throw error;
+      }
+      const result = await api(kind === "card" ? "character-import" : "module-import", {data});
+      if (kind === "card") await refreshCardAfterChange(result.id);
+      else await refreshModuleAfterChange(result.id);
+      notice(kind === "card" ? "角色卡已导入。" : "模组和角色卡已导入。");
+    }));
+  });
+}
+
+click("cards-tab", async () => {
+  await flushAuthoringPage();
+  await ensureLibrary();
+  show("cards");
+});
+
+click("modules-tab", async () => {
+  await flushAuthoringPage();
+  await ensureLibrary();
+  show("modules");
+});
+
+for (const kind of ["self", "npc"]) {
+  $(kind + "-cards-tab").addEventListener("click", () => {
+    if (kind !== cardKind) operation(null, () => showCardGroup(kind, $("card-module-filter").value));
+  });
+}
+
+$("card-module-filter").addEventListener("change", event => {
+  const filter = event.currentTarget;
+  const selected = filter.value;
+  filter.value = filter.dataset.selected ?? "";
+  operation(null, async () => {
+    if (!await leaveCard()) return;
+    filter.value = selected;
+    const cards = renderCardPicker();
+    editCard(cards.find(card => card.id === cardId)?.id ?? cards[0]?.id ?? null);
+  });
+});
+
+click("card-new", async () => {
+  if (!await leaveCard()) return;
+  editCard("");
+  $("card-form").elements.namedItem("name").focus();
+});
+
+$("card-custom-list").addEventListener("input", updateCustomFields);
+$("card-custom-add").addEventListener("click", () => {
+  if (state.busy || $("card-custom-add").disabled) return;
+  const row = customFieldRow({label: "", value: ""}, false);
+  $("card-custom-list").append(row);
+  updateCustomFields();
+  row.querySelector("input").focus();
+});
+
+for (const tab of ["detail", "assets"]) {
+  $("card-" + tab + "-tab").addEventListener("click", () => showCardTab(tab));
+}
+
+$("card-asset-preview").addEventListener("close", () => $("card-asset-preview-image").removeAttribute("src"));
+
+submit("card-asset-form", async () => {
+  const card = currentCard();
+  const kind = cardKind;
+  const input = $("card-asset-file");
+  const file = input.files[0];
+  if (!card || !file) return;
+  if (file.size > cardAssetSize) throw new Error("请选择 8 MiB 以内的图片。");
+  const role = $("card-asset-role").value;
+  const data = toBase64(await file.arrayBuffer());
+  const {assets} = await api("card-asset-upload", {kind, card: card.id, role, filename: file.name, data});
+  card.assets = assets;
+  if (input.files[0] === file) input.value = "";
+  renderCardAssets(card);
+  notice("图片已上传。");
+});
+
+submit("card-form", lockAuthoring(async () => {
+  if (cardId !== "") {
+    await cardSave.flush();
+    return;
+  }
+  const fields = cardEdits();
+  if (!fields.name) throw new Error("请填写名字。");
+  if (cardKind === "npc" && !["personality", "background", "appearance"].some(key => fields[key])) {
+    throw new Error("请填写性格、背景或外貌。");
+  }
+  if (!checkCustomFields()) return;
+  const card = await api(cardKind === "self" ? "personas" : "character-cards", cardPayload(fields), {preserveDraft: true});
+  await refreshCardAfterChange(card.id);
+  notice("卡片已创建。");
+}));
+
+click("card-copy", lockAuthoring(async () => {
+  const old = currentCard();
+  if (!old || !await cardSave.flush() || !checkCustomFields()) return;
+  const duplicate = cardKind === "npc" ? await api("character-copy", {id: old.id})
+    : await api("personas", {...Object.fromEntries(personaFields.map(field => [field, old[field] ?? ""])),
+      name: old.name.slice(0, 57) + " 副本", custom_fields: old.custom_fields ?? []});
+  await refreshCardAfterChange(duplicate.id);
+  notice("卡片已复制。");
+}));
+
+click("card-delete", lockAuthoring(async () => {
+  const old = currentCard();
+  if (!old || !await leaveCard() || !window.confirm("删除「" + old.name + "」？")) return;
+  await api(cardKind === "self" ? "persona-delete" : "character-delete", {id: old.id});
+  await refreshCardAfterChange();
+  notice("卡片已删除。");
+}));
+
+click("card-export", async () => {
+  if (!await cardSave.flush() || !checkCustomFields()) return;
+  downloadLibraryJSON(await api("character-export", {id: cardId}), cardId + "-v3");
+});
+
+bindLibraryImport("card", leaveCard);
+
+$("module-item-add").addEventListener("click", () => {
+  if (state.busy) return;
+  moduleItems.push({id: "item-" + crypto.randomUUID(), name: "", held: 1, location_id: null, quantity: 0, public: true});
+  renderModuleItems();
+  $("module-items").lastElementChild.querySelector("input").focus();
+});
+
+click("module-add-location", lockAuthoring(async () => {
+  if (!await moduleSave.flush()) return;
+  const name = $("module-new-location-name").value.trim();
+  if (!name) throw new Error("请填写地点名称。");
+  const field = $("module-location-make-opening").checked ? "new_opening_location" : "new_location";
+  await applyModuleChange({[field]: name});
+  const added = modulePlaces.find(place => place.name === name);
+  if (added) $("module-places").querySelector(`details[data-place="${CSS.escape(added.id)}"]`).open = true;
+  notice("地点已保存。");
+}));
+
+$("module-new-location-name").addEventListener("keydown", event => {
+  if (event.key !== "Enter" || event.isComposing) return;
+  event.preventDefault();
+  $("module-add-location").click();
+});
+
+click("module-add-resident", lockAuthoring(async () => {
+  if (!await moduleSave.flush()) return;
+  const name = $("module-resident-name").value.trim();
+  if (!name) throw new Error("请填写居民名称。");
+  await applyModuleChange({new_resident: {name, location_id: $("module-resident-place").value || null}});
+  notice("居民已添加。");
+}));
+
+$("module-cast-add").addEventListener("click", () => {
+  if (state.busy) return;
+  moduleCast.push({card_id: "", location_id: null});
+  renderModuleCast();
+  $("module-cast").lastElementChild.querySelector("select").focus();
+});
+
+$("module-player-card").addEventListener("change", updateCastChoices);
+
+click("module-cast-browse", async () => {
+  if (!await moduleSave.flush()) return;
+  const module = currentModule();
+  const ref = module.cast[0]?.card_id ?? module.player_card_id;
+  const card = moduleCardOptions().find(option => option.id === ref);
+  const id = card?.kind === "self" ? card.id.slice("persona-".length) : card?.id;
+  await showCardGroup(card?.kind ?? "npc", moduleId, id);
+});
+
+click("card-module-cast", async () => {
+  if (!await cardSave.flush()) return;
+  const id = $("card-module-filter").value;
+  if (id !== moduleId) {
+    if (!await leaveModule()) return;
+    editModule(id);
+  }
+  show("modules");
+  $("module-editor-title").focus();
+});
+
+$("module-form").addEventListener("submit", event => {
+  event.preventDefault();
+  moduleSave.flush();
+});
+
+click("module-copy", lockAuthoring(async () => {
+  if (!await moduleSave.flush()) return;
+  const module = await api("module-copy", {id: moduleId});
+  await refreshModuleAfterChange(module.id);
+  notice("模组已复制，可在这里修改。");
+}));
+
+click("module-delete", lockAuthoring(async () => {
+  if (!await leaveModule() || !window.confirm("删除模组「" + currentModule().manifest.name + "」？")) return;
+  await api("module-delete", {id: moduleId});
+  await refreshModuleAfterChange();
+  notice("模组已删除。");
+}));
+
+click("module-export", async () => {
+  if (!await moduleSave.flush()) return;
+  downloadLibraryJSON(await api("module-export", {id: moduleId}), moduleId + "-garden");
+});
+
+click("module-launch", async () => {
+  if (await moduleSave.flush()) openDemoPicker(moduleId);
+});
+
+bindLibraryImport("module", leaveModule);
+
+async function flushAuthoringPage() {
+  if (!$("cards").hidden) await cardSave.flush();
+  if (!$("modules").hidden) await Promise.all([moduleSave.flush(), draftSave.flush()]);
+}
+
+function authoringHasEdits() {
+  const draftChanged = draftInitial && JSON.stringify(draftFields()) !== JSON.stringify(draftInitial);
+  return Boolean(Object.keys(cardEdits()).length || pendingModuleEdit() || draftChanged);
+}
+
+window.addEventListener("beforeunload", event => {
+  if (!authoringHasEdits()) return;
+  event.preventDefault();
+  event.returnValue = "";
+});
+
+function showModelTab(name) {
+  for (const type of ["text", "image"]) {
+    const active = type === name;
+    $("model-" + type).hidden = !active;
+    const tab = $("model-" + type + "-tab");
+    tab.classList.toggle("active", active);
+    tab.setAttribute("aria-pressed", String(active));
+  }
 }
 
 function toBase64(buffer) {
@@ -1819,6 +3291,11 @@ function submit(id, callback) {
 
 click("session-action", async () => {
   if (state.owner) {
+    const saved = await Promise.all([cardSave.flush(), moduleSave.flush(), draftSave.flush()]);
+    if (saved.includes(false) || authoringHasEdits()) {
+      notice("请处理人设卡或模组里尚未保存的修改，再退出登录。", true, false);
+      return;
+    }
     await api("logout", {});
     window.location.reload();
     return;
@@ -1878,11 +3355,14 @@ $("copy-invite").addEventListener("click", async () => {
 });
 click("begin", openDemoPicker);
 click("new-trial", openDemoPicker);
-click("draft-open", () => create("draft"));
-click("play-tab", () => show("play"));
-click("image-tab", async () => {
-  show("image");
-  const [models, settings] = await Promise.all([api("models"), api("image-settings")]);
+click("draft-open", async () => {
+  if (await draftSave.flush()) openDemoPicker("draft");
+});
+click("play-tab", async () => {
+  await flushAuthoringPage();
+  show("play");
+});
+async function loadImageSettings(models, settings) {
   imageProviders = models.providers;
   $("image-catalog-field").hidden = true;
   const providers = Object.entries(models.providers).map(([id, provider]) => {
@@ -1900,11 +3380,21 @@ click("image-tab", async () => {
   $("image-world").replaceChildren(...state.worlds.map(save => new Option(save.name, save.world)));
   if (state.worlds.some(save => save.world === world)) $("image-world").value = world;
   await loadIllustrationTargets($("image-entry").value);
+}
+click("model-text-tab", () => showModelTab("text"));
+click("model-image-tab", async () => {
+  if (!$("model-image").hidden) return;
+  const [models, settings] = await Promise.all([api("models"), api("image-settings")]);
+  await loadImageSettings(models, settings);
+  showModelTab("image");
 });
 click("admin-tab", async () => {
+  await flushAuthoringPage();
   show("admin");
-  renderSettings(await api("models"), true);
-  await loadDraft();
+  const imageVisible = !$("model-image").hidden;
+  const [models, settings] = await Promise.all([api("models"), imageVisible ? api("image-settings") : null]);
+  renderSettings(models, true);
+  if (imageVisible) await loadImageSettings(models, settings);
 });
 click("save-settings", async () => {
   const [models, save] = await Promise.all([api("models"), api("save?world=" + encodeURIComponent(state.save.world))]);
@@ -1920,6 +3410,7 @@ click("refresh-story-debug", loadTrace);
 click("advance", () => playTurn("advance", {minutes: 60}));
 for (const view of ["featured", "history"]) {
   click(view + "-tab", () => {
+    if (state.view !== view) finishLiveReplies();
     state.view = view;
     toggleCollection(false);
     renderStory("latest");
@@ -2003,17 +3494,6 @@ click("load-model-catalog", async () => {
   $("model-catalog-field").hidden = false;
 });
 $("model-catalog").addEventListener("change", selectCatalogModel);
-click("draft-save", async () => {
-  const kind = $("draft-kind").value;
-  const draft = {kind, text: $("draft-text").value};
-  if (kind === "character" && publicProfileEdited) {
-    draft.public_profile = Object.fromEntries(Object.keys(publicFields)
-      .map(name => [name, $("draft-public-" + name).value.trim()]));
-  }
-  await api("draft", draft);
-  await loadDraft();
-  notice("草稿已保存。");
-});
 function syncDrawer() {
   $("save-drawer").open = !narrowScreen.matches;
 }
@@ -2029,7 +3509,24 @@ for (const id of ["endpoint", "key"]) $(id).addEventListener("input", () => {
   clearModelCatalog();
   updateKeyState();
 });
-$("draft-kind").addEventListener("change", () => operation(null, loadDraft));
+$("draft-panel").addEventListener("toggle", () => {
+  if ($("draft-panel").open && !draftKind) operation(null, () => loadDraft());
+});
+$("draft-kind").addEventListener("change", event => {
+  const select = event.currentTarget;
+  const requested = select.value;
+  if (draftKind) select.value = draftKind;
+  operation(select, lockAuthoring(async () => {
+    if (await draftSave.flush()) {
+      await loadDraft(requested);
+      select.value = requested;
+    }
+  }));
+});
+$("draft-form").addEventListener("submit", event => {
+  event.preventDefault();
+  draftSave.flush();
+});
 $("message").addEventListener("input", updateMessageHint);
 $("message").addEventListener("click", updateReferenceChoices);
 $("play-guide").addEventListener("click", () => $("play-guide-dialog").showModal());
@@ -2083,7 +3580,7 @@ submit("composer", async button => {
       sent += 1;
       state.view = "history";
       toggleCollection(false);
-      assignSave(latest, "latest");
+      assignSave(latest, "latest", true);
     }
     for (const question of questions) {
       const failed = state.ooc.findLast(row => row.question === question.text && row.response?.failed);
@@ -2403,10 +3900,11 @@ window.setInterval(async () => {
   try {
     const save = await api("save?world=" + encodeURIComponent(previous.world));
     const queueChanged = JSON.stringify(save.pending) !== JSON.stringify(previous.pending);
-    if (state.save === previous && !state.busy && (save.version !== previous.version || queueChanged)) {
-      assignLatestSave(save);
-    } else if (state.save === previous && (save.pending ?? []).some(item => item.running)) {
-      refreshMarks(save);
+    if (state.save === previous && !state.busy && !$("play").hidden && !document.hidden) {
+      const reveal = !storyCatchingUp;
+      storyCatchingUp = false;
+      if (save.version !== previous.version || queueChanged) assignLatestSave(save, reveal);
+      else if ((save.pending ?? []).some(item => item.running)) refreshMarks(save);
     }
     if (state.save === previous) {
       state.save.background = save.background;

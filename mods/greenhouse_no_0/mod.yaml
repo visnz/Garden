@@ -8,6 +8,8 @@ manifest:
   description: ''
   language: zh-CN
   narrative_mode: null
+calendar:
+  time_mode: dreamlike
 world:
   premise: 四海为家的旅人携带一只内部可居住的魔法手提箱。家人可以在此共同生活、旅行、招待访客、接委托与收集奇物。
   technology_and_magic: 统一的蒸汽朋克幻想文明与森林魔法。蒸汽列车是常见交通，家庭不拥有专属列车。奇异生命是普通居民，异常可各有条件、表现与边界。

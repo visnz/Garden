@@ -1,12 +1,14 @@
 """A small event reducer for the offline P1 world boundary."""
 
+import re
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import date, timedelta, timezone
 from copy import deepcopy
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from garden_eval.templates import ID
 
-from .definitions import aware_time, checksum, stable_name, starting_state
+from .definitions import aware_time, checksum, life_form, stable_name, starting_state
 
 
 CHARACTER_ACTIONS = {"idle", "observe", "move", "interest", "relationship", "activity"}
@@ -15,6 +17,13 @@ WORLD_ACTIONS = {"idle", "observe", "local_event", "thread", "discover", "inform
 PROPOSAL = {"kind", "target", "detail", "refs", "visibility", "text"}
 PLAYER_RP_LIMIT = 1000
 TASK_ROUTES = {"character", "world", "summary"}
+ROUTINE_PHASES = {
+    "night": ("sleep", "进入夜间睡眠", "就近找了个可以歇脚的位置，安静地睡下了。"),
+    "breakfast": ("meal", "吃早餐", "接着手边的事情前，先吃了几口早饭。"),
+    "lunch": ("meal", "吃午饭", "先停下手里的事情，慢慢吃了些午饭。"),
+    "dinner": ("meal", "吃晚饭", "等手边安静下来，给自己留了一会儿吃晚饭。"),
+    "evening": ("rest", "晚间休息", "放缓了动作，留出一小段安静的时间歇息。"),
+}
 
 
 def visible(visibility, owner, viewer):
@@ -81,8 +90,99 @@ class Replay:
         self.commands = {}
         self.records = {}
         self.deleted_notes = set()
+        self.routine_wakes = {}
         self.state = starting_state(self.locked)
         self.event_knowledge = {actor: {} for actor in self.locked["actors"]}
+
+    def routine_of(self, actor):
+        mod = self.locked["mod"]
+        calendar = mod.get("calendar", {})
+        card = self.locked["actors"].get(actor)
+        if calendar.get("time_mode") != "realistic" or card is None:
+            return None
+        clock = aware_time(self.state["clock"])
+        zone = calendar.get("timezone")
+        if zone == "Asia/Shanghai":
+            clock = clock.astimezone(timezone(timedelta(hours=8)))
+        elif zone == "UTC":
+            clock = clock.astimezone(timezone.utc)
+        elif zone:
+            try:
+                clock = clock.astimezone(ZoneInfo(zone))
+            except (ZoneInfoNotFoundError, ValueError):
+                # Keep the clock's stored offset when the system has no matching time zone.
+                pass
+        needs = life_form(mod, card).get("needs")
+        declared = " ".join(needs or []).casefold()
+        sleeps = needs is None or re.search(r"睡|休眠|\bsleep(?:ing)?\b", declared)
+        eats = needs is None or re.search(r"吃|食|进餐|\b(?:eat(?:ing)?|meals?|food|feed(?:ing)?)\b", declared)
+        rests = sleeps or re.search(r"休息|\brest(?:ing)?\b", declared)
+        hour, day = clock.hour, clock.date()
+        if sleeps and (hour >= 23 or hour < 7):
+            period = "night"
+            if hour < 7:
+                day -= timedelta(days=1)
+            if self.routine_wakes.get(actor) == day.isoformat():
+                return None
+        elif eats and 7 <= hour < 9:
+            period = "breakfast"
+        elif eats and 12 <= hour < 14:
+            period = "lunch"
+        elif eats and 18 <= hour < 20:
+            period = "dinner"
+        elif rests and hour == 22:
+            period = "evening"
+        else:
+            return None
+        return {"phase": ROUTINE_PHASES[period][0], "period": period, "day": day.isoformat()}
+
+    def wake_entry(self, actor):
+        routine = self.routine_of(actor)
+        if routine and routine["phase"] == "sleep":
+            day = routine["day"]
+            return ("wake-character-" + checksum([actor, day])[:24], {"op": "wake_character", "actor": actor, "day": day})
+        return None
+
+    def routine_entries(self):
+        """Record the current phase once, without backfilling every missed day."""
+        if self.state["lifecycle"] != "active":
+            return []
+        entries = []
+        positions = self.state["position"]
+        site = positions["player"]
+        actors = self.locked["actors"]
+        routines = {actor: routine for actor in actors if (routine := self.routine_of(actor))}
+        for actor in sorted(routines, key=lambda id_: positions[id_] != site):
+            routine = routines[actor]
+            period, day = routine["period"], routine["day"]
+            command = "routine-" + checksum([actor, day, period])[:24]
+            location = positions[actor]
+            if command in self.commands or not location:
+                continue
+            _, detail, description = ROUTINE_PHASES[period]
+            scope = "public" if location == site else "actor"
+            target = location
+            if routine["phase"] == "meal":
+                company = [other for other in actors if other != actor and positions[other] == location
+                           and routines.get(other, {}).get("period") == period]
+                company.extend(npc["id"] for npc in self.locked["mod"].get("residents", [])
+                               if npc.get("visibility", "public") == "public" and npc.get("location_id") == location)
+                partner = next(iter(company), None)
+                if partner and (partner not in actors or actor < partner):
+                    target = partner
+                    name = self.state["entities"][partner]["name"]
+                    description = f"给{name[:80]}留了个位置，自己也停下来吃了几口。"
+            text = actors[actor]["name"][:80] + description
+            if scope == "actor":
+                detail = f"{actor[:80]} {day} {period}"
+            if self.hidden_proposal_text(detail + text, "player" if scope == "public" else actor):
+                continue
+            proposal = {"kind": "activity", "target": target, "detail": detail,
+                        "refs": [], "visibility": scope, "text": text}
+            entries.append((command, {"op": "propose", "actor": actor, "proposal": proposal}))
+            if len(entries) == 2:
+                break
+        return entries
 
     def append(self, command, expected, event):
         if type(command) is not str or not command or len(command) > 160:
@@ -159,6 +259,14 @@ class Replay:
             if target not in allowed[status]:
                 raise ValueError("生命周期切换无效")
             self.state["lifecycle"] = target
+        elif op == "wake_character":
+            operation(event, {"op", "actor", "day"})
+            actor, day = event["actor"], event["day"]
+            if (status != "active" or type(actor) is not str or actor not in self.locked["actors"]
+                    or type(day) is not str or len(day) != 10 or date.fromisoformat(day).isoformat() != day
+                    or self.locked["mod"].get("calendar", {}).get("time_mode") != "realistic"):
+                raise ValueError("角色唤醒记录无效")
+            self.routine_wakes[actor] = day
         elif op == "routes":
             operation(event, {"op", "routes"})
             routes = event["routes"]
@@ -253,10 +361,7 @@ class Replay:
             raise ValueError("提议引用了未获知或未公开的事件")
         viewer = "player" if public else actor
         entities = self.state["entities"]
-        hidden_names = (name for e in entities.values() if not visible(e["visibility"], "world", viewer)
-                        for name in [e["name"], *e["aliases"]])
-        if (unseen_in_text(detail + text, forbidden_words(self.locked, self.events, viewer))
-                or unseen_in_text(detail + text, hidden_names)):
+        if self.hidden_proposal_text(detail + text, viewer):
             raise ValueError("在提议中发现不可见信息")
         entity = entities.get(target)
         if kind in {"idle", "discover"}:
@@ -305,6 +410,13 @@ class Replay:
                 self.state["incidents"][key] = id_
             else:
                 self.state["threads"][f"{target}:{scope}"] = {**evidence, "target": target}
+
+    def hidden_proposal_text(self, text, viewer):
+        hidden_names = (name for entity in self.state["entities"].values()
+                        if not visible(entity["visibility"], "world", viewer)
+                        for name in [entity["name"], *entity["aliases"]])
+        return (unseen_in_text(text, forbidden_words(self.locked, self.events, viewer))
+                or unseen_in_text(text, hidden_names))
 
 
     def register_resident(self, id_, review):

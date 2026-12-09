@@ -58,7 +58,7 @@ def definition_from_files(mod_path, card_paths, player_path, style_path=None, st
                       load_template(player_path), load_template(style_path) if style_path else None, start)
 
 
-def definition(mod, cards, player, style=None, start=None):
+def definition(mod, cards, player, style=None, start=None, *, allow_empty_cast=False):
     for entry in [mod, player, *cards] + ([style] if style is not None else []):
         fields(entry, {"schema_version": str}, "definition")
         if entry["schema_version"] != "0.1":
@@ -67,7 +67,7 @@ def definition(mod, cards, player, style=None, start=None):
     validate_card(player, "player", draft=False)
     if style is not None:
         validate_style(style)
-    if not cards:
+    if not cards and not allow_empty_cast:
         raise ValueError("开档至少需要一张角色卡")
     actors = {}
     for card in cards:
@@ -85,6 +85,10 @@ def definition(mod, cards, player, style=None, start=None):
     if len(canonical(value).encode("utf-8")) > 512 * 1024:
         raise ValueError("组合定义超过 512 KiB")
     return value
+
+
+def life_form(mod, card):
+    return {**mod.get("life_forms", {}).get(card.get("life_form_id"), {}), **card.get("life_form", {})}
 
 
 def starting_state(locked):
@@ -127,7 +131,7 @@ def starting_state(locked):
             "interests": {}, "relationships": {}, "activities": {},
             "item_stock": {id_: deepcopy(item["pickup"]) for id_, item in items.items() if "pickup" in item},
             "consumables": {id_: True for id_, item in items.items() if item.get("consumable")},
-            "inventory": {}, "resident_items": {},
+            "inventory": dict(mod["opening"].get("inventory", {})), "resident_items": {},
             "threads": {}, "routes": {}, "incidents": {}, "clock": locked["start"], "wall_anchor": locked["start"],
             "narration": {key: mod.get("narration", {}).get(key, default)
                           for key, default in {"length": 50, "playfulness": 50, "emoji": False}.items()},

@@ -13,7 +13,8 @@
     <a class="wordmark" href="/" aria-label="Garden 箱庭首页"><span class="mark" aria-hidden="true"></span>Garden <span class="wordmark-cn">箱庭</span></a>
     <nav id="owner-nav" aria-label="主导航" hidden>
       <button id="play-tab" class="nav active" aria-controls="play">游玩</button>
-      <button id="image-tab" class="nav" aria-controls="image">生图</button>
+      <button id="cards-tab" class="nav" aria-controls="cards">人设卡</button>
+      <button id="modules-tab" class="nav" aria-controls="modules">模组</button>
       <button id="admin-tab" class="nav" aria-controls="admin">全局管理</button>
     </nav>
     <button id="session-action" class="quiet session-action" hidden>主人登录</button>
@@ -47,20 +48,89 @@
     </form>
   </dialog>
   <dialog id="demo-dialog" aria-labelledby="demo-title">
-    <h2 id="demo-title">选择试玩世界</h2>
-    <div class="info-label"><label for="entry-module">试玩世界</label><button id="demo-info" class="info-button" type="button" aria-label="试玩世界介绍">i</button></div>
+    <h2 id="demo-title">创建存档</h2>
+    <div class="info-label"><label for="entry-module">世界模组</label><button id="demo-info" class="info-button" type="button" aria-label="模组简介">i</button></div>
     <select id="entry-module"></select>
     <label>玩家自设<select id="entry-persona"></select></label>
+    <dl id="entry-persona-details" class="persona-preview" hidden></dl>
     <details id="persona-editor"><summary>创建自设卡</summary>
-      <label>名字<input id="persona-name" maxlength="60"></label>
-      <label>身份<input id="persona-identity" maxlength="240"></label>
-      <label>种族<input id="persona-species" maxlength="80"></label>
-      <button id="persona-store" class="secondary">保存到自设库</button>
+      <form id="entry-persona-form">
+        <div class="fields">
+          <label>名字<input name="name" maxlength="60" required></label>
+          <label>昵称<input name="nickname" maxlength="60"></label>
+          <label>性别<input name="gender" maxlength="30"></label>
+          <label>种族<input name="species" maxlength="80"></label>
+          <label class="wide">身份<input name="identity" maxlength="240"></label>
+          <label class="wide">外貌<textarea name="appearance" rows="2" maxlength="4000"></textarea></label>
+          <label class="wide">性格<textarea name="personality" rows="2" maxlength="4000"></textarea></label>
+          <label class="wide">背景<textarea name="background" rows="2" maxlength="4000"></textarea></label>
+          <div class="field wide">
+            <div class="info-label"><label for="entry-persona-notes">私人备注</label><button class="info-button" type="button" aria-label="私人备注说明" data-info="仅自己在本机人设卡库可见。">i</button></div>
+            <textarea id="entry-persona-notes" name="notes" rows="2" maxlength="4000"></textarea>
+          </div>
+        </div>
+        <button class="secondary">保存自设卡</button>
+      </form>
     </details>
     <label id="adaptation-row">本档身份（可留白）<input id="entry-adaptation" maxlength="240"></label>
     <p role="status" id="entry-status"></p>
-    <button id="entry-confirm" class="primary">确认入场</button>
-    <form method="dialog"><button class="quiet">关闭</button></form>
+    <div class="row"><button id="entry-confirm" class="primary">确认入场</button>
+      <form method="dialog"><button class="quiet">关闭</button></form></div>
+  </dialog>
+  <dialog id="card-guide" aria-labelledby="card-guide-title">
+    <h2 id="card-guide-title">创作向导</h2>
+    <ol class="card-guide-steps" aria-label="创作步骤">
+      <li aria-current="step">想法</li><li>细化</li><li>预览</li>
+    </ol>
+    <form id="card-guide-form">
+      <section id="card-guide-idea-step" aria-label="写下角色想法">
+        <div class="fields">
+          <label>卡片类型<select id="card-guide-kind">
+            <option value="self">玩家自设</option><option value="npc">模组角色</option>
+          </select></label>
+          <div class="field">
+            <div class="info-label"><label for="card-guide-module">参考模组</label><button id="card-guide-module-info" class="info-button" type="button" aria-label="参考模组说明">i</button></div>
+            <select id="card-guide-module"></select>
+          </div>
+          <label class="wide">你的想法<textarea id="card-guide-idea" rows="5" maxlength="1600" placeholder="可以从一个印象、一幕场景，或者一句台词写起。"></textarea></label>
+        </div>
+      </section>
+      <section id="card-guide-detail-step" aria-label="补充人设细节" hidden>
+        <div class="fields">
+          <label>名字<input id="card-guide-name" maxlength="60"></label>
+          <label>身份<input id="card-guide-identity" maxlength="240"></label>
+          <label class="wide">性格<textarea id="card-guide-temperament" rows="2" maxlength="500" placeholder="熟悉的人和陌生人会怎样描述这个角色？"></textarea></label>
+          <label class="wide">动机或矛盾<textarea id="card-guide-motivation" rows="2" maxlength="500" placeholder="有什么放不下，或想做却还没做的事？"></textarea></label>
+          <label class="wide">与他人的关系<textarea id="card-guide-relationships" rows="2" maxlength="400" placeholder="与谁亲近，相处时又有什么顾虑？"></textarea></label>
+          <label class="wide">说话方式<textarea id="card-guide-tone" rows="2" maxlength="500" placeholder="可以写一句这个角色会说的话。"></textarea></label>
+        </div>
+        <details id="card-guide-ai">
+          <summary>用 AI 拟稿</summary>
+          <div class="row card-guide-model">
+            <label>文字模型<select id="card-guide-profile"><option value="mock">Mock（离线）</option></select></label>
+            <button id="card-guide-generate" class="secondary" type="button">AI 拟稿</button>
+          </div>
+        </details>
+      </section>
+      <section id="card-guide-preview-step" aria-label="编辑预览" hidden>
+        <p class="muted">可直接修改下面的字段。带入新卡后，请在资料页创建卡片。</p>
+        <div id="card-guide-preview-fields" class="fields"></div>
+      </section>
+      <p id="card-guide-status" class="muted" role="status" hidden></p>
+      <div class="row card-guide-actions">
+        <button id="card-guide-next" class="primary" type="submit">下一步</button>
+        <button id="card-guide-back" class="quiet" type="button" hidden>上一步</button>
+        <button id="card-guide-close" class="quiet" type="button">关闭</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="card-asset-preview" aria-labelledby="card-asset-preview-title">
+    <div class="author-heading">
+      <h2 id="card-asset-preview-title"></h2>
+      <form method="dialog"><button class="quiet">关闭</button></form>
+    </div>
+    <img id="card-asset-preview-image" alt="">
+    <p id="card-asset-preview-meta" class="muted"></p>
   </dialog>
   <aside class="notification-center" aria-label="全局通知">
     <button id="clear-notifications" class="quiet" type="button" hidden>全部清除</button>
@@ -149,12 +219,12 @@
     </form>
   </dialog>
   <div id="owner-shell" class="layout" hidden>
-    <aside class="sidebar">
+    <aside class="sidebar" id="save-sidebar">
       <details id="save-drawer" open>
         <summary>存档</summary>
         <div class="save-drawer-content">
           <div id="world-list" class="worlds"></div>
-          <button id="new-trial" class="secondary full">创建试玩存档</button>
+          <button id="new-trial" class="secondary full">创建存档</button>
           <div id="save-actions" class="save-actions" hidden>
             <button id="lifecycle" class="quiet full">休眠</button>
             <a id="export" class="quiet full" download>下载备份</a>
@@ -279,6 +349,218 @@
           </div>
         </div>
       </section>
+      <section id="cards" aria-labelledby="cards-title" hidden>
+        <header class="admin-head"><h1 id="cards-title">人设卡</h1></header>
+        <div class="segmented author-tabs" role="group" aria-label="人设卡类别">
+          <button id="self-cards-tab" class="active" aria-pressed="true">玩家自设</button>
+          <button id="npc-cards-tab" aria-pressed="false">模组角色</button>
+        </div>
+        <div class="author-layout">
+          <section class="panel author-picker" aria-label="卡片列表">
+            <div class="row">
+              <button id="card-new" class="secondary" type="button">新建卡片</button>
+              <button id="card-guide-open" class="quiet" type="button" aria-haspopup="dialog">创作向导</button>
+              <button id="card-import" class="quiet" type="button" hidden>导入 V3</button>
+              <input id="card-file" type="file" accept=".json,application/json" aria-label="选择 Character Card V3 JSON" hidden>
+            </div>
+            <label id="card-filter" hidden>所属模组<select id="card-module-filter"></select></label>
+            <button id="card-module-cast" class="quiet" type="button" hidden>调整开场角色引用</button>
+            <ul id="card-list" class="author-list"></ul>
+            <p id="card-empty" class="muted" hidden></p>
+          </section>
+          <section class="panel" id="card-editor" aria-labelledby="card-editor-title" hidden>
+            <div class="author-heading">
+              <h2 id="card-editor-title"></h2>
+              <span id="card-builtin" class="muted" hidden>范例卡 · 复制后可修改</span>
+            </div>
+            <div class="segmented author-tabs" role="group" aria-label="人设卡内容">
+              <button id="card-detail-tab" class="active" aria-pressed="true" aria-controls="card-form" type="button">资料</button>
+              <button id="card-assets-tab" aria-pressed="false" aria-controls="card-assets-panel" type="button">图片素材</button>
+            </div>
+            <form id="card-form">
+              <fieldset id="card-fields" class="author-fields">
+                <div class="fields">
+                  <label>名字<input name="name" maxlength="60" required></label>
+                  <label>昵称<input name="nickname" maxlength="60"></label>
+                  <label>性别<input name="gender" maxlength="30"></label>
+                  <label>种族<input name="species" maxlength="80"></label>
+                  <label class="wide">身份<input name="identity" maxlength="240"></label>
+                  <label id="card-player-relationship-field" class="wide" hidden>与玩家的初始关系<textarea name="player_relationship" rows="2" maxlength="400"></textarea></label>
+                  <label id="card-player-address-field" hidden>角色称呼玩家<input name="player_address" maxlength="60"></label>
+                  <label id="card-player-calls-field" hidden>玩家称呼角色<input name="player_calls_character" maxlength="60"></label>
+                  <label class="wide">外貌<textarea name="appearance" rows="2" maxlength="16000"></textarea></label>
+                  <label class="wide">性格<textarea name="personality" rows="3" maxlength="16000"></textarea></label>
+                  <label class="wide">背景<textarea name="background" rows="3" maxlength="16000"></textarea></label>
+                  <label id="card-speech-field" class="wide">说话方式<textarea name="speech_style" rows="2" maxlength="4000"></textarea></label>
+                  <div id="card-communication-field" class="field wide">
+                    <div class="info-label"><label for="card-communication">沟通方式</label><button class="info-button" type="button" aria-label="沟通方式说明" data-info="每行一种方式，例如动作、眼神、犬吠。可留空，沿用模组的生命形态设定。">i</button></div>
+                    <textarea id="card-communication" name="communication" rows="2"></textarea>
+                  </div>
+                  <div class="field wide">
+                    <div class="info-label"><label for="card-notes">私人备注</label><button class="info-button" type="button" aria-label="私人备注说明" data-info="仅自己在本机人设卡库可见。">i</button></div>
+                    <textarea id="card-notes" name="notes" rows="2" maxlength="4000"></textarea>
+                  </div>
+                </div>
+              </fieldset>
+              <details id="card-custom-fields" class="author-source">
+                <summary>自定义字段</summary>
+                <div id="card-custom-list" class="card-custom-list"></div>
+                <p id="card-custom-status" class="muted author-save-status" role="status" hidden>填写完整的字段名和内容后保存。</p>
+                <button id="card-custom-add" class="secondary" type="button">添加字段</button>
+              </details>
+              <p id="card-save-status" class="author-save-status muted" role="status" hidden></p>
+              <div class="row author-actions">
+                <button id="card-create" class="primary" type="submit">创建卡片</button>
+                <button id="card-copy" class="secondary" type="button">复制</button>
+                <button id="card-export" class="quiet" type="button">导出 V3</button>
+                <button id="card-delete" class="quiet author-remove" type="button">删除</button>
+              </div>
+            </form>
+            <section id="card-assets-panel" aria-label="人设卡图片素材" hidden>
+              <div class="info-label card-assets-heading">
+                <h3>图片素材</h3>
+                <button class="info-button" type="button" aria-label="图片素材说明" data-info="参考图用于记录角色外貌，立绘可放全身图，其他素材可存聊天框等备用图。支持 PNG、JPEG、WebP 和 GIF，每张最多 8 MiB，每卡最多 12 张。&#10;内置卡也可在本机添加图片。修改内置人设文字需先复制卡片，副本可另配图片。">i</button>
+              </div>
+              <p id="card-assets-status" class="muted" role="status" hidden></p>
+              <form id="card-asset-form">
+                <div class="row card-asset-inputs">
+                  <label>分类<select id="card-asset-role">
+                    <option value="reference">参考图</option>
+                    <option value="portrait">立绘</option>
+                    <option value="other">其他素材</option>
+                  </select></label>
+                  <label class="card-asset-file-label">图片文件<input id="card-asset-file" type="file" accept="image/png,image/jpeg,image/webp,image/gif,.png,.jpg,.jpeg,.webp,.gif" required></label>
+                  <button class="secondary">上传图片</button>
+                </div>
+              </form>
+              <div id="card-asset-list"></div>
+            </section>
+            <p id="card-references" class="muted author-references" hidden></p>
+          </section>
+        </div>
+      </section>
+      <section id="modules" aria-labelledby="modules-title" hidden>
+        <header class="admin-head"><h1 id="modules-title">模组</h1></header>
+        <div class="author-layout">
+          <section class="panel author-picker" aria-label="模组列表">
+            <button id="module-import" class="secondary" type="button">导入模组</button>
+            <input id="module-file" type="file" accept=".json,application/json" aria-label="选择 Garden 模组包 JSON" hidden>
+            <ul id="module-list" class="author-list"></ul>
+          </section>
+          <section class="panel" id="module-editor" aria-labelledby="module-editor-title" hidden>
+            <div class="author-heading">
+              <h2 id="module-editor-title" tabindex="-1"></h2>
+              <span id="module-builtin" class="muted" hidden>范例模组 · 复制后可修改</span>
+            </div>
+            <form id="module-form">
+              <fieldset id="module-fields" class="author-fields">
+                <div class="fields">
+                  <label>模组名称<input id="module-name" maxlength="120" required></label>
+                  <div class="field">
+                    <div class="info-label"><label for="module-time">角色时间模式</label><button class="info-button" type="button" aria-label="角色时间模式说明" data-info="未指定（原版节奏）：世界时钟和角色推进沿用原版规则。饮食和休息随场景自然发生，也不会额外引导迷离氛围。&#10;现实作息：角色按世界时钟和各自习惯安排饮食、休息与交往。&#10;迷离时间：角色随叙事情境自由行动，生活节奏更松散。开档时锁定此设置。">i</button></div>
+                    <select id="module-time">
+                      <option value="">未指定（原版节奏）</option>
+                      <option value="realistic">现实作息</option>
+                      <option value="dreamlike">迷离时间</option>
+                    </select>
+                  </div>
+                  <label class="wide">模组简介<textarea id="module-description" rows="2" maxlength="500"></textarea></label>
+                  <label class="wide">开场正文<textarea id="module-opening" rows="4" maxlength="12000" required></textarea></label>
+                </div>
+              </fieldset>
+              <details class="module-section" id="module-world-section" open>
+                <summary>世界与风格</summary>
+                <div class="module-section-body">
+                  <div class="fields">
+                    <label class="wide">世界观<textarea id="module-premise" rows="3"></textarea></label>
+                    <label>时代<textarea id="module-era" rows="2"></textarea></label>
+                    <label>文化<textarea id="module-culture" rows="2"></textarea></label>
+                    <label class="wide">科技与魔法<textarea id="module-technology-and-magic" rows="3"></textarea></label>
+                    <label class="wide">世界氛围<textarea id="module-atmosphere" rows="2"></textarea></label>
+                    <label class="wide">叙事倾向（每行一项）<textarea id="module-tendencies" rows="4"></textarea></label>
+                    <label class="wide">美术风格<textarea id="module-visual-style" rows="3" required></textarea></label>
+                  </div>
+                </div>
+              </details>
+              <details class="module-section" id="module-people-section">
+                <summary>人物</summary>
+                <div class="module-section-body">
+                  <label>默认玩家卡<select id="module-player-card"></select></label>
+                  <div class="author-heading">
+                    <div class="info-label"><h3>开场角色</h3><button class="info-button" type="button" aria-label="开场角色说明" data-info="从阵容移除只解除这个模组的引用。范例模组可复制后编辑。">i</button></div>
+                    <button id="module-cast-browse" class="quiet" type="button">查看阵容人设卡</button>
+                  </div>
+                  <div id="module-cast" class="author-cast"></div>
+                  <p id="module-cast-empty" class="muted" hidden>暂无开场角色。</p>
+                  <button id="module-cast-add" class="secondary" type="button">添加开场角色</button>
+                  <h3>模组居民</h3>
+                  <div id="module-residents" class="author-cast"></div>
+                  <div id="module-new-resident" class="row module-inline-form">
+                    <label>居民名称<input id="module-resident-name" maxlength="120"></label>
+                    <label>所在地点<select id="module-resident-place"></select></label>
+                    <button id="module-add-resident" class="secondary" type="button">添加居民</button>
+                  </div>
+                </div>
+              </details>
+              <details class="module-section" id="module-places-section" open>
+                <summary>地点</summary>
+                <div class="module-section-body">
+                  <label>开场地点<select id="module-opening-location"></select></label>
+                  <div id="module-places" class="author-cast"></div>
+                  <p id="module-places-empty" class="muted" hidden>暂无地点。</p>
+                  <div id="module-new-location" class="row module-inline-form">
+                    <label>地点名称<input id="module-new-location-name" maxlength="120"></label>
+                    <label class="toggle"><input id="module-location-make-opening" type="checkbox">作为开场地点</label>
+                    <button id="module-add-location" class="secondary" type="button">添加地点</button>
+                  </div>
+                </div>
+              </details>
+              <details class="module-section" id="module-items-section">
+                <summary>物品</summary>
+                <div class="module-section-body">
+                  <div class="author-heading">
+                    <div class="info-label"><h3>物品与初始存量</h3><button class="info-button" type="button" aria-label="物品存量说明" data-info="背包数量填 0、摆放地点选不摆放，可保留物品定义供之后使用。删除会移除这个模组里的物品定义和初始存量。">i</button></div>
+                    <button id="module-item-add" class="quiet" type="button">添加物品</button>
+                  </div>
+                  <div id="module-items" class="author-cast"></div>
+                  <p id="module-items-empty" class="muted" hidden>暂无物品。</p>
+                </div>
+              </details>
+              <details class="author-source">
+                <summary>模组 YAML</summary>
+                <label class="sr-only" for="module-text">模组 YAML</label>
+                <textarea id="module-text" class="editor" rows="15" spellcheck="false"></textarea>
+              </details>
+              <p id="module-save-status" class="author-save-status muted" role="status" hidden></p>
+              <div class="row author-actions">
+                <button id="module-copy" class="secondary" type="button">复制模组</button>
+                <button id="module-export" class="quiet" type="button">导出模组包</button>
+                <button id="module-launch" class="secondary" type="button">用此模组开档</button>
+                <button id="module-delete" class="quiet author-remove" type="button">删除</button>
+              </div>
+            </form>
+          </section>
+        </div>
+        <details class="panel" id="draft-panel">
+          <summary>旧版 YAML 草稿</summary>
+          <div class="fields">
+            <label>编辑对象<select id="draft-kind"><option value="mod">世界模组</option><option value="character">角色卡</option><option value="player">玩家卡</option></select></label>
+          </div>
+          <form id="draft-form">
+          <fieldset id="draft-public-profile" class="public-profile-form" hidden>
+            <legend>开场公开资料 <button class="info-button" type="button" aria-label="开场公开资料说明" data-info="新存档开场可在角色词条查看。每项都可留白。">i</button></legend>
+            <div class="fields">
+              <label>公开身份<input id="draft-public-identity" maxlength="60"></label>
+              <label>公开性别<input id="draft-public-gender" maxlength="30"></label>
+              <label class="wide">公开简介<textarea id="draft-public-intro" rows="2" maxlength="180"></textarea></label>
+            </div>
+          </fieldset>
+          <label>YAML 内容<textarea id="draft-text" class="editor" rows="15" spellcheck="false"></textarea></label>
+          <p id="draft-save-status" class="author-save-status muted" role="status" hidden></p>
+          </form>
+          <div class="row"><button id="draft-open" class="secondary">从草稿开档</button></div>
+        </details>
+      </section>
       <section id="admin" hidden>
         <header class="admin-head"><h1>全局管理</h1></header>
         <section class="panel">
@@ -303,22 +585,54 @@
         </section>
         <section class="panel">
           <h2>模型接入</h2>
-          <form id="model-form">
-            <div class="fields">
-              <label>API 接入<select id="provider"></select></label>
-              <label>接入名称<input id="provider-label" maxlength="60" placeholder="例如 DeepSeek 官方或我的中转网关"></label>
-              <label>模型档位<select id="provider-profile"></select></label>
-              <div class="field"><div class="info-label"><label for="profile-id">档位名称</label><button class="info-button" type="button" aria-label="档位名称格式" data-info="以小写字母开头，可用小写字母、数字、短横线和下划线。">i</button></div>
-                <input id="profile-id" required maxlength="60" pattern="[a-z][a-z0-9_\-]*" placeholder="例如 claude-sonnet"></div>
-              <label class="wide">Base URL<input id="endpoint" required type="url" maxlength="400" placeholder="例如 https://api.example.com/v1"></label>
-              <label>模型 ID<input id="model-id" required maxlength="150"></label>
-              <label>API Key<input id="key" type="password" autocomplete="new-password" maxlength="600" placeholder="填写或更新本机密钥"></label>
-              <div class="wide row model-catalog-row"><button id="load-model-catalog" type="button" class="secondary">获取模型列表</button><label id="model-catalog-field" hidden>网关模型<select id="model-catalog"></select></label></div>
-            </div>
-            <label class="check"><input id="json-mode" type="checkbox" checked>支持 JSON 模式</label>
-            <div class="row"><button class="primary">保存接入</button><button id="check-draft" class="secondary">测试当前填写</button><span id="key-state" class="muted" aria-live="polite"></span></div>
-          </form>
-          <div class="row check-call"><label>已保存档位<select id="check-profile"></select></label><button id="check-model" class="secondary">测试所选档位</button></div>
+          <div class="segmented author-tabs" role="group" aria-label="接入类型">
+            <button id="model-text-tab" class="active" aria-controls="model-text" aria-pressed="true">文字</button>
+            <button id="model-image-tab" aria-controls="model-image" aria-pressed="false">图片</button>
+          </div>
+          <div id="model-text">
+            <form id="model-form">
+              <div class="fields">
+                <label>API 接入<select id="provider"></select></label>
+                <label>接入名称<input id="provider-label" maxlength="60" placeholder="例如 DeepSeek 官方或我的中转网关"></label>
+                <label>模型档位<select id="provider-profile"></select></label>
+                <div class="field"><div class="info-label"><label for="profile-id">档位名称</label><button class="info-button" type="button" aria-label="档位名称格式" data-info="以小写字母开头，可用小写字母、数字、短横线和下划线。">i</button></div>
+                  <input id="profile-id" required maxlength="60" pattern="[a-z][a-z0-9_\-]*" placeholder="例如 claude-sonnet"></div>
+                <label class="wide">Base URL<input id="endpoint" required type="url" maxlength="400" placeholder="例如 https://api.example.com/v1"></label>
+                <label>模型 ID<input id="model-id" required maxlength="150"></label>
+                <label>API Key<input id="key" type="password" autocomplete="new-password" maxlength="600" placeholder="填写或更新本机密钥"></label>
+                <div class="wide row model-catalog-row"><button id="load-model-catalog" type="button" class="secondary">获取模型列表</button><label id="model-catalog-field" hidden>网关模型<select id="model-catalog"></select></label></div>
+              </div>
+              <label class="check"><input id="json-mode" type="checkbox" checked>支持 JSON 模式</label>
+              <div class="row"><button class="primary">保存接入</button><button id="check-draft" class="secondary">测试当前填写</button><span id="key-state" class="muted" aria-live="polite"></span></div>
+            </form>
+            <div class="row check-call"><label>已保存档位<select id="check-profile"></select></label><button id="check-model" class="secondary">测试所选档位</button></div>
+          </div>
+          <div id="model-image" hidden>
+            <form id="image-settings-form">
+              <div class="fields">
+                <label>API 接入<select id="image-provider" required></select></label>
+                <label>生图模型 ID<input id="image-model" required maxlength="150"></label>
+                <div class="wide row model-catalog-row"><button id="image-load-catalog" type="button" class="secondary">查询网关模型</button><label id="image-catalog-field" hidden>网关模型<select id="image-catalog"></select></label></div>
+                <div class="field">
+                  <div class="info-label"><label for="image-size">生成尺寸</label><button class="info-button" type="button" aria-label="生成尺寸说明" data-info="填写网关支持的宽x高，留空使用网关默认值。物品和地点卡会显示 600×300 预览，费用按网关实际生成的图计。">i</button></div>
+                  <input id="image-size" maxlength="9" pattern="[1-9][0-9]{1,3}x[1-9][0-9]{1,3}" placeholder="例如 1200x600">
+                </div>
+              </div>
+              <div class="info-label"><label class="check"><input id="image-base64" type="checkbox" checked>请求 Base64 响应</label><button class="info-button" type="button" aria-label="生图接口说明" data-info="此页使用网关的 /images/generations 接口。若模型默认返回 Base64 且拒绝 response_format 参数，取消此选项。">i</button></div>
+              <button class="primary">保存生图接入</button>
+            </form>
+            <h3 class="model-subtitle">物品与场景插画</h3>
+            <form id="illustration-form">
+              <div class="fields">
+                <label>存档<select id="image-world" required></select></label>
+                <label>物品或地点<select id="image-entry" required></select></label>
+                <label class="wide">画面描述<textarea id="image-prompt" rows="3" maxlength="1800" required></textarea></label>
+              </div>
+              <button id="image-generate" class="primary" disabled>生成插画</button>
+              <p id="image-output-size" class="muted" role="status" hidden></p>
+              <img id="image-preview" class="illustration-preview" width="600" height="300" alt="" hidden>
+            </form>
+          </div>
         </section>
         <section class="panel">
           <h2>调用记录</h2>
@@ -334,54 +648,6 @@
               <option value="UTC">UTC</option>
             </select></label>
           </div>
-        </section>
-        <section class="panel" id="draft-panel">
-          <h2>模组与角色草稿</h2>
-          <div class="fields">
-            <label>编辑对象<select id="draft-kind"><option value="mod">世界模组</option><option value="character">角色卡</option><option value="player">玩家卡</option></select></label>
-          </div>
-          <fieldset id="draft-public-profile" class="public-profile-form" hidden>
-            <legend>开场公开资料 <button class="info-button" type="button" aria-label="开场公开资料说明" data-info="新存档开场可在角色词条查看。每项都可留白。">i</button></legend>
-            <div class="fields">
-              <label>公开身份<input id="draft-public-identity" maxlength="60"></label>
-              <label>公开性别<input id="draft-public-gender" maxlength="30"></label>
-              <label class="wide">公开简介<textarea id="draft-public-intro" rows="2" maxlength="180"></textarea></label>
-            </div>
-          </fieldset>
-          <label>YAML 内容<textarea id="draft-text" class="editor" rows="15" spellcheck="false"></textarea></label>
-          <div class="row"><button id="draft-save" class="primary">保存草稿</button><button id="draft-open" class="secondary">从草稿开档</button></div>
-        </section>
-      </section>
-      <section id="image" hidden>
-        <header class="admin-head"><h1>生图</h1></header>
-        <section class="panel">
-          <h2>生图接入</h2>
-          <form id="image-settings-form">
-            <div class="fields">
-              <label>API 接入<select id="image-provider" required></select></label>
-              <label>生图模型 ID<input id="image-model" required maxlength="150"></label>
-              <div class="wide row model-catalog-row"><button id="image-load-catalog" type="button" class="secondary">查询网关模型</button><label id="image-catalog-field" hidden>网关模型<select id="image-catalog"></select></label></div>
-              <div class="field">
-                <div class="info-label"><label for="image-size">生成尺寸</label><button class="info-button" type="button" aria-label="生成尺寸说明" data-info="填写网关支持的宽x高，留空使用网关默认值。物品和地点卡会显示 600×300 预览，费用按网关实际生成的图计。">i</button></div>
-                <input id="image-size" maxlength="9" pattern="[1-9][0-9]{1,3}x[1-9][0-9]{1,3}" placeholder="例如 1200x600">
-              </div>
-            </div>
-            <div class="info-label"><label class="check"><input id="image-base64" type="checkbox" checked>请求 Base64 响应</label><button class="info-button" type="button" aria-label="生图接口说明" data-info="此页使用网关的 /images/generations 接口。若模型默认返回 Base64 且拒绝 response_format 参数，取消此选项。">i</button></div>
-            <button class="primary">保存生图接入</button>
-          </form>
-        </section>
-        <section class="panel">
-          <h2>物品与场景插画</h2>
-          <form id="illustration-form">
-            <div class="fields">
-              <label>存档<select id="image-world" required></select></label>
-              <label>物品或地点<select id="image-entry" required></select></label>
-              <label class="wide">画面描述<textarea id="image-prompt" rows="3" maxlength="1800" required></textarea></label>
-            </div>
-            <button id="image-generate" class="primary" disabled>生成插画</button>
-            <p id="image-output-size" class="muted" role="status" hidden></p>
-            <img id="image-preview" class="illustration-preview" width="600" height="300" alt="" hidden>
-          </form>
         </section>
       </section>
     </main>

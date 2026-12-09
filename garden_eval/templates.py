@@ -12,6 +12,7 @@ from yaml.events import AliasEvent
 ID = re.compile(r"[a-z][a-z0-9_-]*")
 ZONE = re.compile(r"(?:UTC|[A-Za-z_+-]+(?:/[A-Za-z0-9_+-]+)+)")
 MODES = {"guided", "emergent_limited", "emergent_free"}
+TIME_MODES = {"realistic", "dreamlike"}
 MAX_BYTES = 250_000
 
 
@@ -148,11 +149,19 @@ def validate_mod(obj, draft=False):
         raise TemplateError("opening.known_locations 必须引用公开地点")
     residents = ids(obj.get("residents", []), "residents")
     items = ids(obj.get("items", []), "items")
+    inventory = opening.get("inventory", {})
+    if type(inventory) is not dict or any(
+        id_ not in items or items[id_].get("visibility", "public") != "public" or type(quantity) is not int
+        or not 1 <= quantity <= 999 for id_, quantity in inventory.items()
+    ):
+        raise TemplateError("开场背包需要引用公开物品，每种数量 1–999")
     for item in items.values():
         if "consumable" in item and type(item["consumable"]) is not bool:
             raise TemplateError("items.consumable 需要布尔值")
         if "pickup" in item:
             pickup = fields(item["pickup"], {"location_id": str, "quantity": int}, "items.pickup")
+            if "visible_on_arrival" in pickup and type(pickup["visible_on_arrival"]) is not bool:
+                raise TemplateError("items.pickup.visible_on_arrival 需要布尔值")
             location = locations.get(pickup["location_id"])
             if (item.get("visibility", "public") != "public" or not location
                     or location.get("visibility", "public") != "public"
@@ -163,6 +172,9 @@ def validate_mod(obj, draft=False):
         if type(neighbors) is not list or any(type(ref) is not str or ref not in locations or ref == loc
                                               for ref in neighbors):
             raise TemplateError(f"locations.{loc} 的相邻地点无效")
+        visible_exits = locations[loc].get("visible_exits", [])
+        if type(visible_exits) is not list or any(type(ref) is not str or ref not in neighbors for ref in visible_exits):
+            raise TemplateError(f"locations.{loc}.visible_exits 需要引用相邻地点")
         exit_types = locations[loc].get("exit_types", {})
         if type(exit_types) is not dict or any(target not in neighbors or type(kind) is not str
                                                or kind not in {"walk", "portal", "pocket"}
@@ -180,12 +192,17 @@ def validate_mod(obj, draft=False):
         ref = record.get("location_id")
         if ref is not None and (type(ref) is not str or ref not in locations):
             raise TemplateError("开场或居民引用了未知地点")
+    if opening.get("location_id") and locations[opening["location_id"]].get("visibility", "public") != "public":
+        raise TemplateError("开场地点需要公开可见")
     if "calendar" in obj:
-        calendar = fields(obj["calendar"], {"timezone": str, "time_scale": (int, float),
-                                            "sync_real_holidays": bool}, "calendar")
-        if not ZONE.fullmatch(calendar["timezone"]):
+        calendar = fields(obj["calendar"], {}, "calendar")
+        shape = {"timezone": str, "time_scale": (int, float), "sync_real_holidays": bool, "time_mode": str}
+        fields(calendar, {key: types for key, types in shape.items() if key in calendar}, "calendar")
+        if "time_mode" in calendar and calendar["time_mode"] not in TIME_MODES:
+            raise TemplateError("calendar.time_mode 需要 realistic 或 dreamlike")
+        if "timezone" in calendar and not ZONE.fullmatch(calendar["timezone"]):
             raise TemplateError("calendar.timezone 需要 IANA 名称格式")
-        scale = calendar["time_scale"]
+        scale = calendar.get("time_scale", 1)
         if not math.isfinite(scale) or scale <= 0:
             raise TemplateError("calendar.time_scale 需要有限正数")
     if "lifecycle" in obj:
@@ -223,10 +240,36 @@ def validate_public_profile(profile):
     return {name: value.strip() for name, value in profile.items() if value.strip()}
 
 
+def validate_custom_fields(value):
+    if type(value) is not list or len(value) > 12:
+        raise TemplateError("自定义字段最多 12 项")
+    result = []
+    seen = set()
+    for row in value:
+        fields(row, {"label": str, "value": str}, "自定义字段")
+        if row.keys() != {"label", "value"}:
+            raise TemplateError("自定义字段只接受名称和内容")
+        label, content = row["label"].strip(), row["value"].strip()
+        if not 1 <= len(label) <= 40 or not 1 <= len(content) <= 600:
+            raise TemplateError("自定义字段需要 1–40 字的名称和 1–600 字的内容")
+        key = label.casefold()
+        if key in seen:
+            raise TemplateError("自定义字段名称不能重复")
+        seen.add(key)
+        result.append({"label": label, "value": content})
+    return result
+
+
 def validate_card(obj, kind, draft):
     appearance_types = dict if kind == "character" else (str, dict)
     fields(obj, {"name": str, "age": (type(None), int, float, str), "background": str,
                  "appearance": appearance_types}, kind)
+    names = ("nickname", "player_calls_character") if kind == "character" else ("nickname",)
+    for name in names:
+        if name in obj and (type(obj[name]) is not str or len(obj[name]) > 60):
+            raise TemplateError(f"{kind}.{name} 需要是不超过 60 字的文字")
+    if "custom_fields" in obj:
+        validate_custom_fields(obj["custom_fields"])
     if isinstance(obj["appearance"], dict):
         appearance = fields(obj["appearance"], {"description": str, "reference_assets": list}, "appearance")
         text_list(appearance["reference_assets"], "appearance.reference_assets")
@@ -253,6 +296,10 @@ def validate_card(obj, kind, draft):
             nonblank(obj, ["name", "core_personality"], kind)
     else:
         fields(obj, {"identity": str, "autopilot": dict}, kind)
+        if "gender" in obj and (type(obj["gender"]) is not str or len(obj["gender"]) > 30):
+            raise TemplateError("玩家卡的性别需要是不超过 30 字的文字")
+        if "personality_optional" in obj and type(obj["personality_optional"]) is not str:
+            raise TemplateError("玩家卡的性格需要是文字")
         if "reference_assets" in obj:
             fields(obj, {"reference_assets": list}, kind)
             text_list(obj["reference_assets"], "reference_assets")
@@ -306,7 +353,8 @@ def validate_directory(root):
     checks = [(root / f"{kind}_template.yaml", kind, True) for kind in ("mod", "character", "player", "style")]
     demos = root / "demo_mods"
     required = [demos / (name + ".yaml") for name in ("traveler", "windbell", "window_cat")]
-    checks.extend((path, "mod", False) for path in sorted(set(required) | set(demos.glob("*.yaml"))))
+    playtests = root.parent.joinpath("mods").glob("*/playtest/mod.yaml")
+    checks.extend((path, "mod", False) for path in sorted(set(required) | set(demos.glob("*.yaml")) | set(playtests)))
     demo_ids = set()
     for path, kind, draft in checks:
         try:

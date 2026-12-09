@@ -1,0 +1,17 @@
+schema_version: '0.1'
+card_id: daughter
+name: 女儿
+species: 人类
+identity: 随家人旅行的温室住客
+age: null
+background: ''
+core_personality: 喜欢拆开旧机械，遇见怪事先找工具。
+values: []
+interests_and_abilities:
+  hobbies: []
+  preferences: []
+  knowledge_and_skills: []
+appearance:
+  description: ''
+  reference_assets: []
+private_seeds: []

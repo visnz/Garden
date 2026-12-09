@@ -1,0 +1,19 @@
+schema_version: '0.1'
+card_id: ragdoll
+name: 布偶猫
+species: 家猫
+identity: 箱中温室的家猫
+life_form:
+  communication: [动作, 眼神, 猫叫]
+age: null
+background: ''
+core_personality: 对声音和亮处好奇，按自己的步调行动。
+values: []
+interests_and_abilities:
+  hobbies: []
+  preferences: []
+  knowledge_and_skills: []
+appearance:
+  description: ''
+  reference_assets: []
+private_seeds: []

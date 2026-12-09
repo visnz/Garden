@@ -87,6 +87,8 @@ def request_json(provider, key, path, timeout=20, body=None, *, max_response_byt
                   "retry_after": exc.headers.get("Retry-After")}
     except (OSError, URLError, ValueError) as exc:
         result = {"status": None, "error": redact(f"{type(exc).__name__}: {exc}", [key])}
+        if isinstance(exc, TimeoutError) or isinstance(exc, URLError) and isinstance(exc.reason, TimeoutError):
+            result["error_code"] = "timeout"
     return {**result, "seconds": round(time.monotonic() - start, 4)}
 
 

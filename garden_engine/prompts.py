@@ -9,13 +9,19 @@ BOOK = json.loads(BOOK_PATH.read_text(encoding="utf-8"))
 TASKS = {
     "screen_rp": "character", "fixed_character": "character", "open_character": "character",
     "screen_world": "world", "fixed_world": "world", "open_world": "world", "world_ooc": "world", "summary": "summary",
+    "character_draft": "authoring",
 }
 
 
 def build_messages(task, *, mod=None, actor=None, memory=None, current=None, style=None):
     role = TASKS[task]
-    system = [f"【全局规则】\n{BOOK['global']}", f"【Agent 职责】\n{BOOK['roles'][role]}",
-              f"【任务与输出契约 · {task}】\n{BOOK['contracts'][task]}"]
+    system = [] if role == "authoring" else [f"【全局规则】\n{BOOK['global']}"]
+    system.extend([f"【Agent 职责】\n{BOOK['roles'][role]}", f"【任务与输出契约 · {task}】\n{BOOK['contracts'][task]}"])
+    time_mode = (mod or {}).get("time_mode")
+    if time_mode in BOOK["time_modes"] and task in {"open_character", "open_world"}:
+        system.append("【模组时间模式】\n" + BOOK["time_modes"][time_mode])
+    if current and current.get("player"):
+        system.append("【玩家角色资料】\n" + BOOK["player_profile"])
     if memory and memory.get("recalled_events"):
         system.append("【关联旧事】\n" + BOOK["recall"])
     if role == "character":
@@ -33,11 +39,12 @@ def build_messages(task, *, mod=None, actor=None, memory=None, current=None, sty
 
 def documentation():
     lines = [f"# Garden 完整 Agent Prompt · {BOOK['version']}", "", "## 全局规则", "", BOOK["global"]]
-    for section, key in (("Agent 职责", "roles"), ("任务与输出契约", "contracts")):
+    for section, key in (("Agent 职责", "roles"), ("任务与输出契约", "contracts"), ("模组时间模式", "time_modes")):
         lines.extend(["", f"## {section}"])
         for name, body in BOOK[key].items():
             lines.extend(["", f"### {name}", "", body])
-    lines.extend(["", "## 关联旧事（有检索结果时注入）", "", BOOK["recall"],
+    lines.extend(["", "## 玩家角色资料", "", BOOK["player_profile"],
+                  "", "## 关联旧事（有检索结果时注入）", "", BOOK["recall"],
                   "", "## 默认文风包", "", BOOK["style_default"], "", "### 场景氛围", "", BOOK["style_atmosphere"],
                   "", "## 每次调用注入的数据", "",
                   "| 字段 | 内容 |", "|---|---|",

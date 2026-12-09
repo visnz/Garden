@@ -5,13 +5,24 @@ from copy import deepcopy
 
 from garden_eval.api import encode
 
-from .definitions import stable_name
+from .definitions import life_form, stable_name
 from .prompts import build_messages
 from .world import CHARACTER_ACTIONS, WORLD_ACTIONS, event_visible, visible
 
 
 def select(obj, keys):
     return {k: obj[k] for k in keys if k in obj}
+
+
+def profile_view(card, fields):
+    profile = {}
+    for key in fields:
+        value = card.get(key)
+        if key == "appearance" and isinstance(value, dict):
+            value = value.get("description")
+        if isinstance(value, str) and value.strip():
+            profile[key] = value[:500]
+    return profile
 
 
 def event_view(rec):
@@ -57,28 +68,28 @@ def event_content(event):
     return tuple(event.get(field) for field in ("actor", "kind", "target", "detail", "text"))
 
 
-def recall_events(replay, viewer, entities, query, recent):
+def recall_events(replay, viewer, entities, query, recent, *, references=()):
     names = {}
     for entity in entities:
         for label in (entity["name"], *entity["aliases"]):
             name = stable_name(label)
             if len(name) >= 2:
                 names.setdefault(name, set()).add(entity["id"])
-    if not names:
-        return []
     # Longer visible names take precedence over substrings. Shared labels remain ambiguous.
-    pattern = re.compile("|".join(map(re.escape, sorted(names, key=lambda name: (-len(name), name)))))
+    pattern = re.compile("|".join(map(re.escape, sorted(names, key=lambda name: (-len(name), name))))) if names else None
 
     def mentioned(text):
         matches = set()
-        for match in pattern.finditer(stable_name(text)):
+        for match in pattern.finditer(stable_name(text)) if pattern else ():
             ids = names[match[0]]
             if len(ids) == 1:
                 matches.update(ids)
         return matches
 
     # Third-person RP normally names the player, regardless of the current topic.
-    focus = mentioned(query) - {"player"}
+    visible_ids = {entity["id"] for entity in entities}
+    explicit = {ref["id"] for ref in references} & visible_ids
+    focus = (explicit | mentioned(query)) - {"player"}
     if not focus:
         return []
     recent_ids = {record["id"] for record in recent}
@@ -122,14 +133,19 @@ def build_context(replay, task, *, actor=None, scene_input=None, character_propo
     mod = locked["mod"]
     actor_data = select(card, ("name", "identity", "species", "background", "core_personality", "values",
                                "temperament", "interests_and_abilities", "speech_style", "routine",
-                               "initiative", "independence", "player_relationship", "player_address", "public_profile"))
+                               "initiative", "independence", "player_address", "public_profile"))
     if card:
-        form_id = card.get("life_form_id")
-        actor_data["life_form"] = {**mod.get("life_forms", {}).get(form_id, {}), **card.get("life_form", {})}
+        actor_data["life_form"] = life_form(mod, card)
+        actor_data.update(profile_view(card, ("appearance", "nickname", "player_calls_character", "player_relationship")))
+        if card.get("custom_fields"):
+            actor_data["custom_fields"] = list(card["custom_fields"])
     world_data = select(mod.get("world", {}), ("premise", "era", "culture", "technology_and_magic", "atmosphere"))
     allowed_mod = {"world": world_data, "constraints": select(mod["constraints"], ("hard", "soft")),
                    "id": mod["manifest"]["mod_id"], "version": mod["manifest"]["version"],
                    "narrative_mode": mod["manifest"]["narrative_mode"], "narrative": mod.get("narrative", {})}
+    time_mode = mod.get("calendar", {}).get("time_mode")
+    if time_mode:
+        allowed_mod["time_mode"] = time_mode
     knowledge = replay.event_knowledge.get(viewer)
     recent = role_view(replay, viewer)
     memory = {"events": [with_knowledge({**record, "text": record["text"][:240]}, knowledge) for record in recent],
@@ -143,7 +159,7 @@ def build_context(replay, task, *, actor=None, scene_input=None, character_propo
         seeds = mod["story"].get("seeds")
         if isinstance(seeds, list) and seeds:
             allowed_mod["story_seeds"] = [seed[:180] for seed in seeds[:4] if isinstance(seed, str)]
-    source_ids = {event["id"] for event in recent}
+    development_sources = set()
     public_sources = {r["id"] for r in replay.events if event_visible(r, "player", public_only=True)}
     visible_entities = [select(e, ("id", "name", "kind", "aliases")) for e in state["entities"].values()
                         if visible(e["visibility"], "world", viewer)]
@@ -154,7 +170,7 @@ def build_context(replay, task, *, actor=None, scene_input=None, character_propo
                      and (viewer == "world" or v["actor"] in (viewer, "world"))]
         selected = [v for v in available[-4:] if v["target"] in targets]
         memory["developments"][segment] = [with_knowledge(item, knowledge, ref="source") for item in selected]
-        source_ids.update(v["source"] for v in selected)
+        development_sources.update(v["source"] for v in selected)
     current = {
         "time": state["clock"], "opening": mod["opening"]["text"],
         "entities": visible_entities,
@@ -162,6 +178,32 @@ def build_context(replay, task, *, actor=None, scene_input=None, character_propo
         "neighbors": state["entities"].get(state["position"].get(viewer), {}).get("neighbors", []),
         "actions": sorted(CHARACTER_ACTIONS if viewer != "world" else WORLD_ACTIONS),
     }
+    player_site = state["position"]["player"]
+    viewer_site = state["position"].get(viewer)
+    scene_site = (turn or {}).get("scene_site", player_site) if viewer == "world" else viewer_site
+    scene = next((place for place in mod.get("locations", []) if place["id"] == scene_site), None)
+    if scene and isinstance(scene.get("description"), str) and scene["description"].strip():
+        current["scene_description"] = scene["description"][:500]
+    if viewer == "world":
+        current["player"] = profile_view(locked["player"], ("name", "nickname", "identity", "species", "gender", "appearance",
+                                                            "background", "personality_optional"))
+        if locked["player"].get("custom_fields"):
+            current["player"]["custom_fields"] = list(locked["player"]["custom_fields"])
+    elif viewer_site is not None and viewer_site == player_site:
+        current["player"] = profile_view(locked["player"], ("name", "nickname", "species", "gender", "appearance"))
+    if time_mode == "realistic":
+        if card:
+            actor_data["id"] = viewer
+        scene = player_site if viewer == "world" else viewer_site
+        company = {id_: cast_card for id_, cast_card in locked["actors"].items()
+                   if id_ != viewer and scene is not None and state["position"].get(id_) == scene}
+        if company:
+            current["company"] = [{"id": id_, **profile_view(cast_card, ("name", "appearance"))}
+                                  for id_, cast_card in list(company.items())[:4]]
+        considered = locked["actors"] if viewer == "world" else [viewer, *company]
+        routines = {id_: routine["phase"] for id_ in considered if (routine := replay.routine_of(id_))}
+        if routines:
+            current["routine_phases"] = routines
     if card:
         current["narration"] = state["narration"]
         if viewer in state["resident_items"]:
@@ -188,7 +230,7 @@ def build_context(replay, task, *, actor=None, scene_input=None, character_propo
                 "nearby": {id_: stock["quantity"] for id_, stock in state["item_stock"].items()
                            if stock["location_id"] == site and stock["quantity"] > 0},
                 "held": state["inventory"],
-                "tracked": sorted(state["item_stock"]),
+                "tracked": sorted(state["item_stock"].keys() | mod["opening"].get("inventory", {}).keys()),
                 "consumables": [id_ for id_ in state["consumables"]
                                 if id_ in state["inventory"] or id_ in state["item_stock"]
                                 and state["item_stock"][id_]["location_id"] == site],
@@ -206,7 +248,8 @@ def build_context(replay, task, *, actor=None, scene_input=None, character_propo
         style = "\n".join(str(v) for v in style_book["style_traits"].values())
         if style_book["avoid"]:
             style += "\n避免：" + "、".join(style_book["avoid"])
-    recalled = (recall_events(replay, viewer, visible_entities, scene_input[1], recent)
+    recalled = (recall_events(replay, viewer, visible_entities, scene_input[1], recent,
+                              references=(turn or {}).get("entity_refs", ()))
                 if scene_input and scene_input[0] == "rp" else [])
     recalled = [with_knowledge(record, knowledge) for record in recalled]
     while True:
@@ -214,7 +257,7 @@ def build_context(replay, task, *, actor=None, scene_input=None, character_propo
             memory["recalled_events"] = recalled
         else:
             memory.pop("recalled_events", None)
-        refs = source_ids | {event["id"] for event in recalled}
+        refs = development_sources | {event["id"] for event in memory["events"] + recalled}
         current["valid_refs"] = sorted(refs)
         current["public_refs"] = sorted(refs & public_sources)
         messages = build_messages(task, mod=allowed_mod, actor=actor_data, memory=memory, current=current, style=style)
@@ -224,6 +267,16 @@ def build_context(replay, task, *, actor=None, scene_input=None, character_propo
             recalled.pop()
         elif memory.get("player_notes"):
             memory["player_notes"].pop(0)
+        elif actor_data.get("custom_fields"):
+            actor_data["custom_fields"].pop()
+        elif current.get("player", {}).get("custom_fields"):
+            current["player"]["custom_fields"].pop()
+        elif current.get("opening") and memory["events"]:
+            current.pop("opening")
+        elif len(memory["events"]) > 2:
+            memory["events"].pop(0)
+        elif current.get("player", {}).get("background"):
+            current["player"].pop("background")
         else:
             return messages
 

@@ -73,6 +73,36 @@ class WebTests(TestCase):
         self.assertEqual((locked["player"]["name"], locked["player"]["identity"]), ("青芽", "检票员"))
         self.assertIn("黄铜铃", [item["name"] for item in locked["mod"]["items"]])
 
+    def test_nicknames_route_role_turns_and_only_story_fields_enter_context(self):
+        catalog = self.engine.catalog
+        persona = catalog.save_persona({"name": "青芽", "nickname": "芽芽", "notes": "只供管理的自设备注"})
+        module = catalog.copy_module("greenhouse_trial")
+        for slot in module["cast"]:
+            card = catalog.copy_character(slot["card_id"])
+            if slot["actor_id"] == "ragdoll":
+                edits = {"name": "布偶猫", "nickname": "布丁", "player_calls_character": "小面包"}
+            else:
+                edits = {"name": "女儿", "player_address": "青芽哥"}
+            catalog.save_character({"id": card["id"], "notes": "只供管理的角色备注", **edits})
+            slot["card_id"] = card["id"]
+        catalog.save_module({"id": module["id"], "cast": module["cast"]})
+        world = self.engine.create("nicknames", module["id"], persona["id"])
+        requests = []
+
+        def simulated(messages):
+            requests.append(json.loads(messages[1]["content"]))
+            return mock_story(messages)
+
+        self.engine.models.mock.responder = simulated
+        played = self.engine.turn("nicknames", "rp", "pet-name1", world["version"], text="青芽朝小面包招了招手。")
+        self.assertEqual(played["history"][-1]["speaker_id"], "ragdoll")
+        self.assertEqual(requests[0]["actor"]["nickname"], "布丁")
+        self.assertEqual(requests[0]["actor"]["player_calls_character"], "小面包")
+        self.assertEqual(requests[0]["current"]["player"]["nickname"], "芽芽")
+        self.assertNotIn("只供管理", json.dumps(requests, ensure_ascii=False))
+        greeted = self.engine.turn("nicknames", "rp", "pet-name2", played["version"], text="青芽向女儿打了个招呼。")
+        self.assertIn("你好，青芽哥", greeted["history"][-1]["text"])
+
     def test_scene_keeps_two_responses_under_their_actors_and_world_text_separate(self):
         self.engine.create("glass", "greenhouse_trial")
         locked = self.engine.store.load("local", "glass").locked
@@ -442,6 +472,43 @@ class WebTests(TestCase):
         with self.assertRaisesRegex(ValueError, "visibility"):
             self.engine.parse_proposal(json.dumps(proposal))
 
+    def test_format_repair_preserves_dialogue_and_leaves_incomplete_json_rejected(self):
+        for raw in (
+            '{"kind":"observe","detail":"留意窗边","visibility":"public","text":"林栗说："再等等。"\n窗帘动了动。"}',
+            '{"kind":"observe","detail":"留意窗边" "visibility":"public","text":"林栗说：\\"再等等。\\"\\n窗帘动了动。"}',
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(self.engine.parse_proposal(raw)["text"], '林栗说："再等等。"\n窗帘动了动。')
+        for raw in ('{"kind":"observe","text":"林栗走到窗边。',
+                    '{"kind":"observe","refs":["one" "two"],"detail":"留意窗边","visibility":"public","text":"风停了。"}'):
+            with self.subTest(raw=raw), self.assertRaisesRegex(ValueError, "无法解析为 JSON"):
+                self.engine.parse_proposal(raw)
+
+    def test_usable_role_reply_at_limit_reaches_world_validation(self):
+        models = self.engine.models
+        models.save({"provider": "custom", "endpoint": "https://example.invalid/v1",
+                     "profile_id": "limited-role", "model_id": "synthetic", "key": "synthetic-key", "json_mode": True})
+        self.engine.admin().assign_routes("trial", "limited-route", self.created["version"], {"character": "limited-role"})
+        before = self.engine.status("trial")
+        reply = '{"kind":"observe","target":"home","detail":"招呼青栗","refs":[],"visibility":"public","text":"林栗说："回来啦。""}'
+        response = {"status": 200, "seconds": 0, "body": {"choices": [
+            {"message": {"content": reply}, "finish_reason": "length"},
+        ]}}
+        with patch.object(models.adapter, "complete", return_value=response) as complete:
+            played = self.engine.turn("trial", "rp", "finish-at-limit", before["version"],
+                                      text="青栗向林栗挥手。", consent=True)
+        complete.assert_called_once()
+        self.assertTrue(any(row["speaker_id"] == "linli" and row["text"] == '林栗说："回来啦。"'
+                            for row in played["history"]))
+        response["body"]["choices"][0]["message"]["content"] = reply[:-2]
+        with (patch.object(models.adapter, "complete", return_value=response),
+              self.assertRaisesRegex(ValueError, "模型回复达到输出上限")):
+            self.engine.turn("trial", "rp", "partial-limit", played["version"], text="青栗站在窗边。", consent=True)
+        with (patch.object(models.adapter, "complete", side_effect=TimeoutError("read timed out")),
+              self.assertRaisesRegex(ValueError, "等待供应商回复超时")):
+            self.engine.turn("trial", "rp", "network-timeout", played["version"], text="青栗站在窗边。", consent=True)
+        self.assertEqual(self.engine.status("trial")["history"], played["history"])
+
     def test_missing_observation_target_uses_current_location_before_world_reviews(self):
         reviewed = []
 
@@ -785,6 +852,32 @@ class WebTests(TestCase):
         self.assertEqual(failer.calls, 1)
         self.assertEqual(self.engine.status("trial"), ready)
         self.assertNotIn("synthetic-key", json.dumps(self.engine.models.public()))
+
+    def test_local_context_limit_preserves_rp_and_records_no_model_call(self):
+        models = self.engine.models
+        models.save({"provider": "custom", "endpoint": "http://127.0.0.1:11011/v1",
+                     "profile_id": "local-test", "model_id": "test", "key": "synthetic-local-key"})
+        models.config["models"]["local-test"]["context_limit"] = 1024
+        models.adapter = FailingTransport()
+        self.engine.admin().assign_routes("trial", "test-route", self.created["version"], {"character": "local-test"})
+        ready = self.engine.status("trial")
+        start = aware_time(ready["wall_anchor"])
+        text = "青栗把明信片放在桌子上。"
+        self.engine.enqueue_rp("trial", "context-limit", text, consent=True, routes=ready["routes"], current=start)
+        self.engine.run_pending(start + timedelta(seconds=30))
+        status = self.engine.status("trial")
+        self.assertEqual(status["version"], ready["version"])
+        pending, = status["pending"]
+        self.assertIn("角色档位 local-test", pending["error"])
+        self.assertIn("取回原文", pending["hint"])
+        self.assertEqual(self.engine.discard_rp("trial", "context-limit")["recovered_text"], text)
+        self.assertEqual(models.adapter.calls, 0)
+        self.assertEqual(models.usage()["calls"], 0)
+        fields, = [row["fields"] for row in self.engine.server_log()["entries"] if row["action"] == "context_limit"]
+        self.assertEqual((fields["world"], fields["job"], fields["role"]), ("trial", "context-limit", "character"))
+        self.assertEqual(fields["input_budget_bytes"], 256)
+        self.assertGreater(fields["prompt_bytes"], fields["input_budget_bytes"])
+        self.assertNotIn(text, json.dumps(fields, ensure_ascii=False))
 
     def test_model_without_prices_and_key_cannot_follow_endpoint(self):
         self.engine.models.save({"provider": "custom", "endpoint": "http://127.0.0.1:11011/v1",

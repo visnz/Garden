@@ -81,7 +81,7 @@ class WorldStore:
         if type(locked) is not dict or set(locked) != {"mod", "actors", "player", "style", "start"}:
             raise ValueError("锁定定义格式无效")
         checked = definition(locked["mod"], list(locked["actors"].values()), locked["player"],
-                             locked["style"], locked["start"])
+                             locked["style"], locked["start"], allow_empty_cast=True)
         if canonical(checked) != canonical(locked):
             raise ValueError("锁定定义不一致")
         lineage = uuid4().hex if lineage is None else lineage
