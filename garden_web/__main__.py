@@ -81,7 +81,7 @@ class BoundedServer(ThreadingHTTPServer):
 class LocalServer(BoundedServer):
     daemon_threads = False
 
-    def __init__(self, port, garden):
+    def __init__(self, port, garden, public_url=None):
         self.garden = garden
         self.assets = {route: ((PACKAGE / "static" / file).read_bytes(), mime)
                        for route, (file, mime) in ASSETS.items()}
@@ -93,8 +93,31 @@ class LocalServer(BoundedServer):
         self.guest_snapshot = (None, 0, None)
         self.invite_lock = Lock()
         self.invite_server = None
+        if public_url is None:
+            self.public_url = None
+            self.public_host = None
+            self.public_tls = False
+        else:
+            parsed = urlsplit(public_url)
+            if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                raise ValueError("--public-url 需要形如 https://域名 的完整地址")
+            self.public_url = f"{parsed.scheme}://{parsed.netloc}"
+            self.public_host = parsed.netloc
+            self.public_tls = parsed.scheme == "https"
         super().__init__(port, Handler, 24)
         self.cookie = f"garden_owner_{self.server_address[1]}"
+
+    def ensure_invite_server(self, port=0):
+        if self.invite_server is not None:
+            return self.invite_server
+        listener = InviteServer(self, port)
+        try:
+            Thread(target=listener.serve_forever, name="garden-invites", daemon=True).start()
+        except RuntimeError:
+            listener.server_close()
+            raise
+        self.invite_server = listener
+        return listener
 
     def control_file(self):
         return self.garden.data / f"control-{self.server_address[1]}.token"
@@ -121,19 +144,12 @@ class LocalServer(BoundedServer):
                 raise ValueError("Garden 正在停止")
             token = self.access.issue_invite()
             try:
-                if self.invite_server is None:
-                    listener = InviteServer(self)
-                    try:
-                        Thread(target=listener.serve_forever, name="garden-invites", daemon=True).start()
-                    except RuntimeError:
-                        listener.server_close()
-                        raise
-                    self.invite_server = listener
+                self.ensure_invite_server()
             except (OSError, RuntimeError) as exc:
                 self.access.revoke_invite()
                 raise ValueError("无法启动本机邀请入口") from exc
-            port = self.invite_server.server_address[1]
-            return {"url": f"http://127.0.0.1:{port}/#invite={token}", "expires_in": INVITE_SECONDS}
+            base = self.public_url or f"http://127.0.0.1:{self.invite_server.server_address[1]}"
+            return {"url": f"{base}/#invite={token}", "expires_in": INVITE_SECONDS}
 
     def server_close(self):
         with self.invite_lock:
@@ -206,14 +222,24 @@ class Handler(BaseHTTPRequestHandler):
             raise LoginRequired("请先登录玩家模式")
 
     def session_cookie(self, token="", max_age=0):
-        return f"{self.server.cookie}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}"
+        cookie = f"{self.server.cookie}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}"
+        if getattr(self.server, "public_tls", False) and self.headers.get("X-Forwarded-Proto") == "https":
+            cookie += "; Secure"
+        return cookie
 
     def host(self):
         value = self.headers.get("Host", "")
         port = self.server.server_address[1]
-        if value not in {f"127.0.0.1:{port}", f"localhost:{port}"}:
-            raise PermissionError("服务仅接受本机地址")
+        allowed = {f"127.0.0.1:{port}", f"localhost:{port}"}
+        public = getattr(self.server, "public_host", None)
+        if public:
+            allowed.add(public)
+        if value not in allowed:
+            raise PermissionError("服务仅接受已配置的地址")
         return value
+
+    def origin_allowed(self, host):
+        return self.headers.get("Origin") in (f"http://{host}", f"https://{host}")
 
     def verify_request(self):
         host = self.host()
@@ -221,7 +247,7 @@ class Handler(BaseHTTPRequestHandler):
         header = "X-Garden-Control" if control else "X-Garden-Token"
         expected = self.server.control_token if control else self.server.token
         given = self.headers.get(header, "").encode()
-        if self.headers.get("Origin") != f"http://{host}":
+        if not self.origin_allowed(host):
             raise PermissionError("请求需要来自当前 Garden 页面")
         if not hmac.compare_digest(given, expected.encode()):
             if not control:
@@ -407,7 +433,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def reaction_stream(self):
         access = self.server.access
-        if self.headers.get("Origin") not in (None, f"http://{self.host()}"):
+        if self.headers.get("Origin") is not None and not self.origin_allowed(self.host()):
             raise PermissionError()
         token = self.owner_token()
         listener = access.subscribe()
@@ -556,11 +582,13 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class InviteServer(BoundedServer):
-    def __init__(self, console):
+    def __init__(self, console, port=0):
         self.console = console
         self.assets = console.assets
         self.token = token_urlsafe(24)
-        super().__init__(0, InviteHandler, 12)
+        self.public_host = console.public_host
+        self.public_tls = console.public_tls
+        super().__init__(port, InviteHandler, 12)
         self.cookie = f"garden_invite_{self.server_address[1]}"
 
 
@@ -610,6 +638,8 @@ def main():
     parser.add_argument("--root", type=Path, default=Path.cwd())
     parser.add_argument("--no-scheduler", action="store_true", help="验证或按需启动时停用时间触发")
     parser.add_argument("--set-owner-password", action="store_true", help="在本地终端设置网页主人密码")
+    parser.add_argument("--public-url", help="云端反代后的公开地址，如 https://garden.example.com（仅邀请入口用）")
+    parser.add_argument("--invite-port", type=int, help="启动即开启邀请入口并绑定该本机端口（供反代固定上游）")
     args = parser.parse_args()
     if args.set_owner_password:
         if not os.isatty(0):
@@ -625,7 +655,17 @@ def main():
         print("密码已设置。刷新 Garden 网页后可登录。")
         return
     garden = Garden(args.root, args.data)
-    with LocalServer(args.port, garden) as server:
+    try:
+        server = LocalServer(args.port, garden, public_url=args.public_url)
+    except ValueError as exc:
+        parser.error(str(exc))
+    with server:
+        if args.invite_port is not None:
+            try:
+                server.ensure_invite_server(args.invite_port)
+            except OSError as exc:
+                parser.error(f"邀请入口无法绑定 127.0.0.1:{args.invite_port}（{exc}）")
+            print(f"Garden invites http://127.0.0.1:{args.invite_port}/", flush=True)
         atomic_text(server.control_file(), server.control_token)
         workers = []
         if not args.no_scheduler:

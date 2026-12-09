@@ -1559,12 +1559,17 @@ class GuestHTTPTests(TestCase):
         self.addCleanup(server.stopping.set)
         return server
 
-    def request(self, path, data=None, *, cookie=None, origin=None, server=None, raw=False, token=None):
+    def request(self, path, data=None, *, cookie=None, origin=None, server=None, raw=False, token=None,
+                host=None, forwarded=None):
         server = server or self.server
         port = server.server_address[1]
         headers = {"Origin": origin or f"http://127.0.0.1:{port}", "X-Garden-Token": token if token is not None else server.token}
         if cookie:
             headers["Cookie"] = cookie
+        if host:
+            headers["Host"] = host
+        if forwarded:
+            headers["X-Forwarded-Proto"] = forwarded
         body = None
         if data is not None:
             headers["Content-Type"] = "application/json"
@@ -2098,6 +2103,53 @@ class GuestHTTPTests(TestCase):
         self.assertEqual(self.request("/api/reaction", payload)[0], 429)
         self.assertTrue(live.empty())
         self.assertEqual(self.garden.models.usage()["calls"], 0)
+
+    def start_public_server(self, url="https://garden.example.com"):
+        server = self.enterContext(LocalServer(0, self.garden, public_url=url))
+        thread = Thread(target=lambda: server.serve_forever(poll_interval=0.025), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.stopping.set)
+        return server
+
+    def test_public_url_mode_accepts_the_configured_domain_and_issues_domain_invites(self):
+        for bad in ("garden.example.com", "ftp://garden.example.com", "https://"):
+            with self.subTest(url=bad):
+                with self.assertRaises(ValueError):
+                    LocalServer(0, self.garden, public_url=bad)
+        server = self.start_public_server()
+        owner = self.owner_cookie(server=server)
+        self.request("/api/share", {"world": "trial"}, cookie=owner, server=server)
+        status, invite, _ = self.request("/api/invitation", {"enabled": True}, cookie=owner, server=server)
+        self.assertEqual(status, 200, invite)
+        listener = server.invite_server
+        self.assertTrue(invite["url"].startswith("https://garden.example.com/#invite="), invite["url"])
+        token = parse_qs(urlsplit(invite["url"]).fragment)["invite"][0]
+        status, view, _ = self.request("/api/guest", server=listener, host="garden.example.com",
+                                       origin="https://garden.example.com")
+        self.assertEqual(status, 200, view)
+        self.assertTrue(view["invite_required"])
+        self.assertEqual(self.request("/api/guest", server=listener, host="evil.example.com",
+                                      origin="https://evil.example.com")[0], 403)
+        self.assertEqual(self.request("/api/guest", server=listener)[0], 200)
+        _, _, plain = self.request("/api/join", {"invite": token}, server=listener,
+                                   host="garden.example.com", origin="https://garden.example.com")
+        self.assertNotIn("Secure", plain)
+        status, _, secured = self.request("/api/join", {"invite": token}, server=listener,
+                                          host="garden.example.com", origin="https://garden.example.com",
+                                          forwarded="https")
+        self.assertEqual(status, 200)
+        self.assertIn("Secure", secured)
+        status, _, owner_session = self.request("/api/login", {"password": self.password}, server=server,
+                                                host="garden.example.com", origin="https://garden.example.com",
+                                                forwarded="https")
+        self.assertEqual(status, 200)
+        self.assertIn("Secure", owner_session)
+        status, state, _ = self.request("/api/init", server=listener, host="garden.example.com",
+                                        origin="https://garden.example.com")
+        self.assertEqual(status, 200)
+        self.assertFalse(state["owner"])
 
 
     def test_trial_picker_exposes_and_opens_three_valid_starters(self):
