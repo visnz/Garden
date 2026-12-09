@@ -4,7 +4,7 @@ const $ = id => document.getElementById(id);
 const state = {token: "", owner: false, worlds: [], demos: [], save: null, shared: null, settings: null,
   view: "featured", collection: "directory", catalog: null, detail: null, ooc: [],
   collectionPrefs: null, marks: new Map(), markStamp: "", relativeTime: false,
-  busy: false, guestView: null, guestStamp: null,
+  busy: false, guestView: null, guestStamp: null, guestDirectoryStamp: null, publicWorlds: [],
   inspiration: null,
   invitationEntry: false, inviteUntil: 0, inviteLink: ""};
 const labels = {active: "运行中", sleeping: "休眠中", archived: "已归档"};
@@ -201,7 +201,7 @@ async function api(path, body, options = {}, refreshed = false) {
   }
   if (!response.ok) {
     if (response.status === 401 && state.owner && !options.preserveDraft) window.location.reload();
-    throw new Error(result.error ?? "请求失败");
+    throw Object.assign(new Error(result.error ?? "请求失败"), {status: response.status});
   }
   return result;
 }
@@ -275,10 +275,13 @@ function updateControls() {
   $("lifecycle").disabled = !save || save.lifecycle === "archived" || state.busy;
   $("lifecycle").textContent = save?.lifecycle === "sleeping" ? "唤醒存档" : save?.lifecycle === "archived" ? "已归档" : "休眠存档";
   const shared = state.worlds.find(world => world.world === state.shared);
-  $("shared-world").textContent = shared ? "当前公开 · " + shared.name : "尚未开放存档。";
+  $("shared-world").textContent = state.publicWorlds.length
+    ? `已开放 ${state.publicWorlds.length} 个存档` : "尚未开放存档。";
   const shareWorld = $("share-world").value;
-  $("share-current").disabled = !shareWorld || shareWorld === state.shared || state.busy;
-  $("stop-sharing").hidden = !state.shared;
+  const published = state.publicWorlds.includes(shareWorld);
+  $("share-current").disabled = !shareWorld || published || state.busy;
+  $("stop-sharing").hidden = !published;
+  $("stop-sharing").disabled = state.busy;
   const activeInvite = state.inviteUntil > Date.now();
   $("create-invite").textContent = activeInvite ? "重新生成本机测试邀请" : "生成本机测试邀请";
   $("create-invite").disabled = !shared || state.busy;
@@ -306,7 +309,8 @@ function renderWorlds() {
   }));
   const picker = $("share-world");
   const chosen = picker.value || state.shared;
-  picker.replaceChildren(...state.worlds.map(world => new Option(world.name, world.world)));
+  picker.replaceChildren(...state.worlds.map(world => new Option(
+    state.publicWorlds.includes(world.world) ? world.name + "（已公开）" : world.name, world.world)));
   if (state.worlds.some(world => world.world === chosen)) picker.value = chosen;
 }
 
@@ -1425,18 +1429,50 @@ async function refreshList() {
   state.demos = initial.demos ?? [];
   state.personas = initial.personas ?? [];
   state.shared = initial.shared;
+  state.publicWorlds = initial.public_worlds ?? [];
   state.inviteUntil = initial.invite_seconds ? Date.now() + initial.invite_seconds * 1000 : 0;
   renderWorlds();
 }
 
 async function refreshGuest() {
-  const {world, view, reactions, invite_required, timezone} = await api("guest");
+  const requested = new URLSearchParams(window.location.search).get("world");
+  if (!state.invitationEntry && requested === null) {
+    const {worlds} = await api("guest-worlds");
+    if (state.owner) return;
+    const list = $("guest-world-list");
+    const stamp = JSON.stringify(worlds);
+    if (state.guestDirectoryStamp !== stamp) {
+      list.replaceChildren(...worlds.map(world => {
+        const link = element("a", world.name);
+        link.href = "/?world=" + encodeURIComponent(world.world);
+        const row = element("li");
+        row.append(link);
+        return row;
+      }));
+      state.guestDirectoryStamp = stamp;
+    }
+    list.hidden = !worlds.length;
+    $("guest-empty-message").textContent = worlds.length ? "选择一个公开存档。" : "主人还没有开放观览。";
+    return;
+  }
+  let result;
+  try {
+    result = await api(state.invitationEntry ? "guest" : "guest?world=" + encodeURIComponent(requested));
+  } catch (error) {
+    if (!state.invitationEntry && error.status === 404) {
+      window.location.replace("/");
+      return;
+    }
+    throw error;
+  }
+  const {world, view, reactions, invite_required, timezone} = result;
   if (state.owner) return;
   if (timezone) setDisplayTimezone(timezone);
   $("guest-empty-message").textContent = invite_required
     ? "请使用主人发来的有效邀请链接。"
     : "主人还没有开放观览。";
   $("guest-world").hidden = !world;
+  $("guest-back").hidden = state.invitationEntry;
   $("guest-empty").hidden = Boolean(world);
   if (view !== state.guestView) {
     $("guest-emoji").replaceChildren(...Object.entries(reactions).map(([emoji, label]) => {
@@ -3395,15 +3431,19 @@ submit("login-form", async () => {
 });
 $("share-world").addEventListener("change", updateControls);
 click("share-current", async () => {
-  const result = await api("share", {world: $("share-world").value});
+  const result = await api("share", {world: $("share-world").value, public: true});
+  if (state.shared !== result.shared) clearInvitation();
   state.shared = result.shared;
-  clearInvitation();
+  state.publicWorlds = result.public_worlds;
+  renderWorlds();
   notice("访客现在可以查看这个存档的公开动态。");
 });
 click("stop-sharing", async () => {
-  const result = await api("share", {world: null});
+  const result = await api("share", {world: $("share-world").value, public: false});
+  if (state.shared !== result.shared) clearInvitation();
   state.shared = result.shared;
-  clearInvitation();
+  state.publicWorlds = result.public_worlds;
+  renderWorlds();
   notice("观览已关闭。");
 });
 click("create-invite", async () => {
@@ -3925,6 +3965,7 @@ operation(null, async () => {
   state.demos = initial.demos ?? [];
   state.personas = initial.personas ?? [];
   state.shared = initial.shared;
+  state.publicWorlds = initial.public_worlds ?? [];
   state.inviteUntil = initial.invite_seconds ? Date.now() + initial.invite_seconds * 1000 : 0;
   $("owner-nav").hidden = false;
   $("owner-shell").hidden = false;

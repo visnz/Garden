@@ -1891,7 +1891,8 @@ class GuestHTTPTests(TestCase):
         self.garden.create("other", "trial")
         cookie = self.owner_cookie()
         self.assertEqual(self.request("/api/share", {"world": "trial"}, cookie=cookie)[0], 200)
-        status, delivery, _ = self.request("/api/guest?world=other")
+        self.assertEqual(self.request("/api/guest?world=other")[0], 404)
+        status, delivery, _ = self.request("/api/guest?world=trial")
         self.assertEqual(status, 200)
         world = delivery["world"]
         self.assertEqual(set(world), {"name", "clock", "lifecycle", "opening", "history"})
@@ -1903,6 +1904,37 @@ class GuestHTTPTests(TestCase):
         self.assertEqual(self.request("/api/reaction", {"view": previous_view, "emoji": "✨"})[0], 400)
         self.assertEqual(self.request("/api/share", {"world": None}, cookie=cookie)[0], 200)
         self.assertIsNone(self.request("/api/guest")[1]["world"])
+
+    def test_public_directory_keeps_multiple_publications_and_hides_private_saves(self):
+        self.garden.create("second", "window_cat")
+        self.garden.create("private", "traveler")
+        self.garden.write_note("trial", "private-note", "不可出现在观览里的原始备注")
+        cookie = self.owner_cookie()
+        # A site upgrading from single-save sharing keeps that publication.
+        self.server.access.sharing.write_text(json.dumps({"world": "trial", "view": "legacy-view"}), encoding="utf-8")
+        self.server.access = type(self.server.access)(self.folder)
+        expected_title = self.garden.guest_view("trial")["name"]
+        self.assertEqual(self.request("/api/guest-worlds")[1], {"worlds": [{"world": "trial", "name": expected_title}]})
+        self.assertEqual(self.request("/api/share", {"world": "second", "public": True})[0], 401)
+        self.assertEqual(self.request("/api/share", {"world": "second", "public": True}, cookie=cookie)[0], 200)
+        self.server.access = type(self.server.access)(self.folder)
+        self.assertEqual(self.request("/api/init", cookie=cookie)[1]["public_worlds"], ["second", "trial"])
+        self.assertEqual(self.request("/api/guest-worlds")[1], {"worlds": [
+            {"world": world, "name": self.garden.guest_view(world)["name"]} for world in ("second", "trial")
+        ]})
+        private = self.request("/api/guest?world=private")
+        self.assertEqual(private[:2], self.request("/api/guest?world=unknown")[:2])
+        self.assertEqual(private[0], 404)
+        self.assertEqual(self.request("/api/save?world=private")[0], 401)
+        self.assertEqual(self.request("/api/save?world=private", cookie=cookie)[0], 200)
+        status, trial, _ = self.request("/api/guest?world=trial")
+        self.assertEqual(status, 200)
+        self.assertNotIn("不可出现在观览里的原始备注", json.dumps(trial, ensure_ascii=False))
+        self.assertEqual(self.request("/api/share", {"world": "trial", "public": False}, cookie=cookie)[0], 200)
+        self.assertEqual(self.request("/api/guest?world=trial")[0], 404)
+        self.assertEqual(self.request("/api/reaction", {"view": trial["view"], "emoji": "✨"})[0], 400)
+        self.assertEqual([item["world"] for item in self.request("/api/guest-worlds")[1]["worlds"]], ["second"])
+        self.assertEqual(self.request("/api/guest?world=second")[0], 200)
 
     def test_reaction_is_live_only_with_cooldown_and_small_fixed_payload(self):
         cookie = self.owner_cookie()
