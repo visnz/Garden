@@ -57,6 +57,8 @@ DRAFTS = {"mod": "mods/greenhouse_no_0/mod.yaml",
 JOB_ID = re.compile(r"[a-zA-Z0-9_-]{8,80}")
 VERDICT = {"decision": str, "reason": str, "initiative": (dict, type(None))}
 OOC_INSPIRATION = re.compile(r"灵感|建议|启发|接下来|怎么继续|怎么接|做点什么|能做什么|可以做什么|没想法|下一步")
+AMBIENT_ASK = re.compile(r"催促|催更|催一催|催一下|转场|切一[些点]|推进剧情|往下走|继续走|描写|描绘|写一写"
+                         r"|氛围|天气|下雪|落雪|(?:环境|场景|世界)描述")
 OOC_OPEN_TOPICS = {"这里", "这儿", "这个地方", "这个世界", "当前场景", "近况", "玩法", "规则"}
 ITEM_GUIDE = ("直接写动作就行，例如「行旅人拿起工作台上的黄铜铃」或「行旅人使用黄铜铃」。"
               "输入 @ 可从词条里选具体物品或人物，例如「行旅人把 @草莓蛋糕 递给 @女儿」。"
@@ -919,9 +921,106 @@ class Garden:
     def ooc(self, world, text, *, consent=False, reply_to=None):
         if type(text) is not str or not text.strip() or len(text) > 500:
             raise ValueError("旁白问题需要 1–500 字")
+        if reply_to is None and AMBIENT_ASK.search(stable_name(text)):
+            return self.ambient(world, text, consent=consent)
         replay = self.store.load(OWNER, world)
         if reply_to is not None:
-            return self.reply_inspiration(world, replay, reply_to, text, consent)
+            result = self.reply_inspiration(world, replay, reply_to, text, consent)
+        else:
+            result = self._ooc_answer(world, replay, text, consent)
+        self.record_narrator(world, text, result["reply"])
+        return result
+
+    def record_narrator(self, world, question, reply):
+        question, reply = question.strip(), reply.strip()
+        if not question or not reply:
+            return
+        try:
+            with self.locks[world]:
+                replay = self.store.load(OWNER, world)
+                self.store.apply(OWNER, world, "narrator-" + uuid4().hex, replay.state["version"],
+                                 {"op": "narrator", "question": question[:500], "reply": reply[:600]})
+        except ValueError:
+            pass
+
+    def ambient(self, world, text, *, consent=False):
+        job = "ambient-" + uuid4().hex[:12]
+        with self.locks[world]:
+            replay = self.store.load(OWNER, world)
+            if replay.state["lifecycle"] != "active":
+                raise ValueError("请先唤醒存档")
+            version = replay.state["version"]
+            current = utc()
+            key = "turn-" + job
+            pending, entries = self.draft_round(replay, key, "ambient", None, None, current)
+            site = pending.state["position"].get("player")
+            cards = pending.locked["actors"]
+            nearby = [a for a in cards if pending.state["position"].get(a) == site]
+            candidates = nearby or list(cards)
+            available = [a for a in candidates if not is_asleep(pending, a)]
+            if not available:
+                available = [a for a in cards if not is_asleep(pending, a)]
+            previous = next((r["event"]["actor"] for r in reversed(pending.events)
+                             if r["event"].get("actor") in available and not r["command"].startswith("routine-")), None)
+            actor = available[0] if available else None
+            if previous:
+                actor = available[(available.index(previous) + 1) % len(available)]
+            cycle = sum(1 for r in replay.events if r["command"].startswith("turn-ambient-"))
+            turn = {"mode": "ambient", "cycle": cycle, "ambient_request": text.strip(), "scene_site": site,
+                    "actor_positions": {id_: pending.state["position"].get(id_) for id_ in cards}}
+            route_character = self.models.choose(pending, "character")
+            route_world = self.models.choose(pending, "world")
+            routes = (route_character, route_world) if actor else (route_world,)
+            if any(route != "mock" for route in routes):
+                self.require_modes(routes, "rp", consent)
+            base = f"{world}:{job}"
+            proposal = self.ask_character(pending, actor, None, route_character, base, "character",
+                                          turn, consent) if actor else None
+            world_turn = {**turn, "primary_actor": actor}
+            response = self.models.call(route_world, build_context(
+                pending, "open_world", character_proposal=public_proposal(proposal) if proposal else None,
+                turn=world_turn, input_bytes=self.models.context_budget(route_world)), base + ":world",
+                consent=consent, accept_complete_json_at_limit=True)
+            raw = model_json(response)
+            verdict = clean_object(raw, VERDICT)
+            if not verdict:
+                self.diagnostics.write("turn", "world_validation", "error", world=world, job=job,
+                                       profile=route_world, validation=model_format_error(raw))
+                raise ValueError(f"世界档位 {route_world} 返回格式有误：{model_format_error(raw)}。本轮未入档。")
+            if verdict["decision"] not in {"allow", "none"}:
+                raise ValueError(f"世界档位 {route_world} 返回格式有误：氛围回合 decision 应为 allow 或 none。本轮未入档。")
+            if not 1 <= len(verdict["reason"].strip()) <= 180:
+                raise ValueError(f"世界档位 {route_world} 返回格式有误：reason 需要 1–180 字。本轮未入档。")
+            hidden_entities = [name for e in replay.state["entities"].values() if e["visibility"] != "public"
+                               for name in [e["name"], *e["aliases"]]]
+            if (unseen_in_text(verdict["reason"], forbidden_words(replay.locked, replay.events, "player"))
+                    or unseen_in_text(verdict["reason"], hidden_entities)):
+                raise ValueError("世界模型的说明含未公开信息，本轮未入档")
+            initiative = verdict["initiative"]
+            if world_portrays_character(initiative, cards):
+                self.diagnostics.write("turn", "world_validation", "skipped", world=world, job=job,
+                                       validation="character_voice")
+                initiative = None
+            if initiative is not None and initiative.get("kind") not in {"observe", "local_event", "idle"}:
+                self.diagnostics.write("turn", "world_validation", "skipped", world=world, job=job,
+                                       validation="ambient_kind")
+                initiative = None
+            entries.insert(0, (key + "-request",
+                               {"op": "narrator", "question": text.strip(), "reply": "（已转为场景描写）"}))
+            if proposal:
+                entries.append((key + "-character", {"op": "propose", "actor": actor, "proposal": proposal}))
+            if initiative is not None:
+                entries.append((key + "-world", {"op": "propose", "actor": "world", "proposal": initiative}))
+            try:
+                records = self.commit_turn(world, job, version, entries, current=current)
+            except ValueError:
+                self.diagnostics.write("turn", "ambient", "error", world=world, job=job, validation="commit")
+                raise
+            self.diagnostics.write("turn", "ambient", "committed", world=world, job=job,
+                                   version=version + len(records), event_count=len(records))
+        return {"reply": "（已转为场景描写，见故事区）", "sources": []}
+
+    def _ooc_answer(self, world, replay, text, consent):
         query = stable_name(text)
         if re.search(r"(?:怎么|如何).{0,8}(?:拿|使用|用|赠送|拾取|指代|引用).{0,8}(?:物品|背包|东西|物件)", query):
             return {"reply": ITEM_GUIDE, "sources": []}
@@ -1107,7 +1206,7 @@ class Garden:
                                        "request_hash": checksum([kind, text, minutes])}))
         for command, event in entries:
             pending.append(command, pending.state["version"], event)
-        if kind in {"rp", "advance", "auto", "scene", "routine"}:
+        if kind in {"rp", "advance", "auto", "scene", "routine", "ambient"}:
             for command, event in pending.routine_entries():
                 pending.append(command, pending.state["version"], event)
                 entries.append((command, event))

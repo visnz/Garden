@@ -283,6 +283,13 @@ class Replay:
                            for name in ("length", "playfulness"))):
                 raise ValueError("叙事设置需要 0–100 的整数和有效的 Emoji 开关")
             self.state["narration"] = dict(settings)
+        elif op == "narrator":
+            operation(event, {"op", "question", "reply"})
+            question, reply = event["question"], event["reply"]
+            if (status == "archived" or type(question) is not str or not question.strip()
+                    or len(question) > 500 or type(reply) is not str or not reply.strip()
+                    or len(reply) > 600):
+                raise ValueError("旁白问答记录无效")
         elif op == "wall_anchor":
             operation(event, {"op", "at"} | ({"request_hash"} if "request_hash" in event else set())
                       | ({"rp_timing"} if "rp_timing" in event else set()))

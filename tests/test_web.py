@@ -16,6 +16,7 @@ import yaml
 from PIL import Image
 
 from garden_engine.backup import pack_save
+from garden_engine.context import build_context, role_view
 from garden_engine.definitions import aware_time
 from garden_engine.store import NotFound
 from garden_eval.emergent import ACTOR, fixture_definition
@@ -226,8 +227,10 @@ class WebTests(TestCase):
         with self.assertRaisesRegex(ValueError, "不同输入"):
             self.engine.turn("trial", "rp", "rp-round-1", self.created["version"], text="青栗转身离开。")
         self.engine.ooc("trial", "此前青栗说了什么")
-        self.assertEqual(self.engine.status("trial"), first)
-        second = self.engine.turn("trial", "advance", "advance-1", first["version"], minutes=60)
+        after_ooc = self.engine.status("trial")
+        self.assertEqual(after_ooc["history"], first["history"])
+        self.assertEqual(after_ooc["version"], first["version"] + 1)
+        second = self.engine.turn("trial", "advance", "advance-1", after_ooc["version"], minutes=60)
         self.assertIn("activity", [e["kind"] for e in second["history"]])
         self.assertTrue(any(e["speaker"] == "世界" and "玛丽" in e["text"] for e in second["history"]))
         self.assertGreater(aware_time(second["clock"]), aware_time(first["clock"]))
@@ -276,7 +279,7 @@ class WebTests(TestCase):
         self.assertIn("@草莓蛋糕", guide["reply"])
         self.assertEqual(self.engine.models.usage()["calls"], 0)
         self.assertEqual(self.engine.directory("glass", "brass_bell")["item_access"], {"held": 0, "nearby": 1})
-        taken = self.engine.turn("glass", "rp", "take-brass-bell", opened["version"],
+        taken = self.engine.turn("glass", "rp", "take-brass-bell", self.engine.status("glass")["version"],
                                  text="行旅人拿起 @[黄铜铃|brass_bell] 。")
         self.assertEqual(self.engine.directory("glass", "brass_bell")["item_access"], {"held": 1, "nearby": 0})
         gifted = self.engine.turn("glass", "rp", "give-brass-bell", taken["version"],
@@ -824,7 +827,7 @@ class WebTests(TestCase):
         initial = self.engine.directory("trial")
         self.assertEqual({entity["id"] for entity in initial["entities"]}, {"home", "town", "player", "linli"})
         self.assertEqual(self.engine.ooc("trial", "玛丽是谁")["sources"], [])
-        scene = self.engine.turn("trial", "rp", "player-guess", self.created["version"],
+        scene = self.engine.turn("trial", "rp", "player-guess", self.engine.status("trial")["version"],
                                  text="青栗猜想公园里有个叫玛丽的人。")
         with self.assertRaises(NotFound):
             self.engine.directory("trial", "mary")
@@ -1000,6 +1003,56 @@ class WebTests(TestCase):
         self.assertIn("【物品·拾取 ×1】", replayed)
         self.assertIn("**青栗**：青栗拿起一份蜂蜜甜甜圈。", replayed)
 
+    def test_ooc_exchange_is_logged_for_screenplay_but_hidden_from_story_views(self):
+        engine = self.engine
+        version = engine.status("trial")["version"]
+        engine.store.apply("local", "trial", "introduced-mary", version,
+                           event("world", text="玛丽走到风铃面包房门前。"))
+        answer = engine.ooc("trial", "玛丽是谁")
+        self.assertEqual(answer["reply"], "玛丽是风铃面包房的店主。")
+        replay = engine.store.load("local", "trial")
+        narrator = [row for row in replay.events if row["event"]["op"] == "narrator"]
+        self.assertEqual(len(narrator), 1)
+        self.assertEqual(narrator[0]["event"]["question"], "玛丽是谁")
+        visible = role_view(replay, "player", public_only=True, limit=max(1, len(replay.events)))
+        self.assertNotIn("玛丽是谁", json.dumps(visible, ensure_ascii=False))
+        messages = build_context(replay, "open_character", actor="linli",
+                                 turn={"mode": "auto", "scene_site": None})
+        self.assertNotIn("玛丽是谁", json.dumps(messages, ensure_ascii=False))
+        public = engine.screenplay("trial")
+        self.assertIn("【旁白】问：玛丽是谁", public)
+        self.assertIn("　答：玛丽是风铃面包房的店主。", public)
+        archive, _ = pack_save(engine.store, "local", "trial")
+        restored = Garden(Path.cwd(), self.folder / "narrator-copy", vault=SimulatedVault())
+        restored.admin().restore("narrator-copy", archive)
+        replayed = restored.screenplay("narrator-copy")
+        self.assertIn("【旁白】问：玛丽是谁", replayed)
+
+    def test_ambient_request_commits_a_light_round_and_marks_the_screenplay(self):
+        engine = self.engine
+        before = engine.create("glass", "greenhouse_trial")
+        result = engine.ooc("glass", "催促一下，切一些环境描写")
+        self.assertEqual(result, {"reply": "（已转为场景描写，见故事区）", "sources": []})
+        after = engine.status("glass")
+        fresh = after["history"][len(before["history"]):]
+        self.assertNotIn("rp", [e["kind"] for e in fresh])
+        self.assertTrue(any(e["speaker"] == "女儿" for e in fresh))
+        self.assertTrue(any(e["speaker"] == "世界" for e in fresh))
+        replay = engine.store.load("local", "glass")
+        narrator = [row for row in replay.events if row["event"]["op"] == "narrator"]
+        self.assertEqual(len(narrator), 1)
+        self.assertEqual(narrator[0]["event"]["question"], "催促一下，切一些环境描写")
+        self.assertTrue(narrator[0]["command"].startswith("turn-ambient-"))
+        script = engine.screenplay("glass")
+        self.assertIn("【催促】", script)
+        self.assertIn("【旁白】问：催促一下，切一些环境描写", script)
+        again = engine.ooc("glass", "再催促一下，来点氛围")
+        self.assertEqual(again["reply"], "（已转为场景描写，见故事区）")
+        replay = engine.store.load("local", "glass")
+        ambient_rounds = {row["command"].split("-request")[0] for row in replay.events
+                          if row["event"]["op"] == "narrator"}
+        self.assertEqual(len(ambient_rounds), 2)
+
     def test_model_without_prices_and_key_cannot_follow_endpoint(self):
         self.engine.models.save({"provider": "custom", "endpoint": "http://127.0.0.1:11011/v1",
                                  "profile_id": "local-test", "model_id": "test", "key": "synthetic-one"})
@@ -1053,7 +1106,9 @@ class WebTests(TestCase):
         self.assertEqual(len(captured), 1)
         self.assertIn("world_ooc", captured[0][0]["content"])
         self.assertEqual(json.loads(captured[0][1]["content"])["actor"], {})
-        self.assertEqual(self.engine.status("trial"), self.created)
+        after = self.engine.status("trial")
+        self.assertEqual(after["history"], self.created["history"])
+        self.assertEqual(after["version"], self.created["version"] + 1)
         self.assertEqual(self.engine.ooc("trial", "玛丽是谁")["sources"], [])
         self.assertEqual(len(captured), 1)
         self.assertEqual(self.engine.trace("trial")["turns"][0]["kind"], "ooc")
@@ -1061,14 +1116,16 @@ class WebTests(TestCase):
     def test_action_inspiration_respects_the_current_location(self):
         before = self.engine.create("glass", "greenhouse_trial")
         self.assertRegex(self.engine.ooc("glass", "给点灵感")["reply"], "布偶猫|女儿")
-        at_platform = self.engine.move_player("glass", before["version"], "platform")
+        at_platform = self.engine.move_player("glass", self.engine.status("glass")["version"], "platform")
         reply = self.engine.ooc("glass", "给点灵感")["reply"]
         self.assertIn("林间站台", reply)
         self.assertNotIn("布偶猫", reply)
         self.assertNotIn("女儿", reply)
         alternate = self.engine.ooc("glass", "换一批灵感。上一批：" + reply)["reply"]
         self.assertNotEqual(alternate, reply)
-        self.assertEqual(self.engine.status("glass"), at_platform)
+        final = self.engine.status("glass")
+        self.assertEqual(final["history"], at_platform["history"])
+        self.assertEqual(final["version"], at_platform["version"] + 2)
 
     def test_world_suggests_a_story_npc_and_only_player_approval_registers_it(self):
         name = "灯盏先生"
@@ -1157,7 +1214,8 @@ class WebTests(TestCase):
         models = self.engine.models
         models.save({"provider": "custom", "endpoint": "https://example.invalid/v1",
                      "profile_id": "narrator", "model_id": "synthetic", "key": "synthetic-key", "json_mode": True})
-        self.engine.admin().assign_routes("glass", "narrator-route", before["version"], {"world": "narrator"})
+        self.engine.admin().assign_routes("glass", "narrator-route", self.engine.status("glass")["version"],
+                                          {"world": "narrator"})
         reply = "追问铃响时，她手里的铃舌有没有震动。\n观察铃身，再和她核对声音传来的方向。"
         response = {"status": 200, "seconds": 0, "body": {"choices": [
             {"message": {"content": reply}, "finish_reason": "stop"},
@@ -1220,7 +1278,9 @@ class WebTests(TestCase):
         self.assertEqual(len(known["sources"]), 1)
         self.assertIn("玛丽", known["sources"][0]["text"])
         self.assertEqual(self.engine.ooc("trial", "陌生人阿罗是谁？")["sources"], [])
-        self.assertEqual(self.engine.status("trial"), advanced)
+        after = self.engine.status("trial")
+        self.assertEqual(after["history"], advanced["history"])
+        self.assertEqual(after["version"], advanced["version"] + 2)
 
     def test_ooc_uses_aliases_and_hides_private_entities(self):
         locked = fixture_definition()
@@ -1696,14 +1756,16 @@ class GuestHTTPTests(TestCase):
         self.assertEqual(opened["refs"], [story[0]["id"]])
         self.assertEqual(garden.models.usage()["api_calls"], 0)
 
-    def test_local_web_ooc_open_question_returns_a_reply_without_mutating_the_save(self):
+    def test_local_web_ooc_open_question_returns_a_reply_and_logs_the_exchange(self):
         owner = self.owner_cookie()
         before = self.garden.status("trial")
         status, body, _ = self.request("/api/ooc", {"world": "trial", "text": "给点灵感", "consent": True},
                                        cookie=owner)
         self.assertEqual(status, 200)
         self.assertIn("林栗", body["reply"])
-        self.assertEqual(self.garden.status("trial"), before)
+        after = self.garden.status("trial")
+        self.assertEqual(after["history"], before["history"])
+        self.assertEqual(after["version"], before["version"] + 1)
 
     def test_global_timezone_defaults_to_utc8_and_is_owner_configurable(self):
         self.assertEqual(self.request("/api/init")[1]["timezone"], "Asia/Shanghai")

@@ -1830,7 +1830,7 @@ let serverLogStamp = "";
 let serverLogLoading = false;
 const serverLogActions = {start: "服务启动", stop: "服务停止", character: "角色模型", world: "世界模型",
   support: "同场角色模型", check: "连接测试", rp: "玩家回合", advance: "手动推进", scene: "场景收尾", auto: "自主推进",
-  character_validation: "角色校验", world_validation: "世界校验", queued_rp: "队列处理",
+  character_validation: "角色校验", world_validation: "世界校验", queued_rp: "队列处理", ambient: "催促描写",
   context_limit: "上下文超限", background_call: "后台调用", prompt_review: "提示词审查"};
 const serverLogResults = {ok: "完成", error: "失败", running: "调用中", committed: "已入档", rejected: "已拒绝", skipped: "已跳过",
   flagged: "命中注入特征"};

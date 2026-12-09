@@ -12,7 +12,7 @@ from garden_engine.definitions import aware_time
 TIME_GAP_MINUTES = 30
 ADVANCE_MARK_SECONDS = 600
 
-SOURCE_TAGS = (("auto-", "【自主推进】"), ("advance-", "【手动推进】"),
+SOURCE_TAGS = (("auto-", "【自主推进】"), ("advance-", "【手动推进】"), ("turn-ambient-", "【催促】"),
                ("scene-", "【场景收尾】"), ("routine-", "【作息】"), ("travel-", "【移动】"))
 
 ITEM_KINDS = {"take": "拾取", "use": "使用", "give": "赠送"}
@@ -58,7 +58,8 @@ def render_screenplay(replay, world="", *, omniscient=False, exported_at=None):
               "- 视角：" + ("全知（含私下与后台标记）" if omniscient else "公开剧本"),
               "- 导出时间：" + _stamp(aware_time(exported_at)) if exported_at else None,
               "- 标记说明：【场景】场景转换与现场事件；【线索推进】可复用的剧情后果；【物品】持有变动；"
-              "【作息】生命形态作息；【自主推进】【手动推进】后台来源。"
+              "【作息】生命形态作息；【自主推进】【手动推进】后台来源；"
+              "【催促】旁白催促触发的氛围回合；【旁白】场外问答记录。"
               + ("全知版追加：（私下）角色内心与私有事实、【世界暗线】、【后台】设置变更。" if omniscient else "")]
     lines += [row for row in header if row]
     lines.append("")
@@ -134,6 +135,9 @@ def render_screenplay(replay, world="", *, omniscient=False, exported_at=None):
         if op == "player_note":
             if record["id"] not in replay.deleted_notes:
                 emit(f"**{player_name}（补写）**：{event['text']}", record, source=False)
+            continue
+        if op == "narrator":
+            emit(f"【旁白】问：{event['question'].strip()}\n　答：{event['reply'].strip()}", record, source=False)
             continue
         if op != "propose":
             continue
