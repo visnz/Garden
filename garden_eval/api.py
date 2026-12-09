@@ -57,6 +57,10 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+
+
 def request_json(provider, key, path, timeout=20, body=None, *, max_response_bytes=2_000_000):
     from .profiles import check_endpoint
 
@@ -67,6 +71,8 @@ def request_json(provider, key, path, timeout=20, body=None, *, max_response_byt
     data = None if body is None else encode(body).encode("utf-8")
     request = Request(base + path, data=data, headers={
         "Authorization": f"Bearer {key}", "Content-Type": "application/json",
+        # 部分中转站前的 Cloudflare 按请求特征拦截 Python 默认 UA。
+        "User-Agent": USER_AGENT,
     })
     start = time.monotonic()
     try:
