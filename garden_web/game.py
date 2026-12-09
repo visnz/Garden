@@ -69,6 +69,7 @@ SIGN_REPAIRED = "玛丽换好了招牌的挂绳"
 SIGN_REHUNG = "玛丽把招牌挂回面包房，照常开门"
 SCENE_IDLE = timedelta(minutes=10)
 ROUTINE_LABELS = {"sleep": "睡觉中", "meal": "用餐中", "rest": "歇息中"}
+AUTO_INSPIRE_QUESTION = "（主动灵感）接下来可以尝试什么？"
 MAP_RECENT_WINDOW = 80
 MOVE_CUE = re.compile(r"移动|前往|走进|走到|来到|过去|去|回|赶|逛|溜")
 CHARACTER_ROLES = ("character", "support")
@@ -633,6 +634,13 @@ class Garden:
         replay = self.store.load(OWNER, world)
         manifest = replay.locked["mod"]["manifest"]
         actors = {id_: card["name"] for id_, card in replay.locked["actors"].items()}
+        inspiration = None
+        if replay.state["narration"].get("auto_inspire", False):
+            latest = next((record for record in reversed(replay.events)
+                           if record["event"]["op"] == "narrator"
+                           and record["event"]["question"] == AUTO_INSPIRE_QUESTION), None)
+            if latest:
+                inspiration = {"text": latest["event"]["reply"], "clock": latest["clock"]}
         events, older = self.public_records(replay)
         featured = [event for event in events if event["kind"] in {"activity", "relationship", "interest", "thread", "local_event", "inform"}][-12:]
         pending = self.queue.visible(OWNER, world)
@@ -646,6 +654,7 @@ class Garden:
                 "opening_recorded": "prologue" in replay.commands, "opening": replay.locked["mod"]["opening"]["text"], "featured": featured,
                 "narration": replay.state["narration"],
                 "scene_status": self.scene_status(replay),
+                "inspiration": inspiration,
                 "history": events, "notes": player_notes(replay), "older": older, "pending": pending,
                 "npc_suggestions": [{"id": id_, "name": review["name"], "description": review["description"]}
                                     for id_, review in replay.state["npc_suggestions"].items() if not review["dismissed"]],
@@ -1497,7 +1506,20 @@ class Garden:
                 raise
             self.diagnostics.write("turn", kind, "committed", world=world, job=job,
                                    version=version + len(records), event_count=len(records))
+            if kind == "rp":
+                self.auto_inspire(world, consent)
             return self.status(world)
+
+    def auto_inspire(self, world, consent):
+        try:
+            replay = self.store.load(OWNER, world)
+            if not replay.state["narration"].get("auto_inspire", False):
+                return
+            result = self._ooc_answer(world, replay, AUTO_INSPIRE_QUESTION, consent)
+            self.record_narrator(world, AUTO_INSPIRE_QUESTION, result["reply"])
+        except (ValueError, OSError) as error:
+            self.diagnostics.write("turn", "auto_inspire", "skipped", world=world,
+                                   exception=type(error).__name__)
 
     def weather_entry(self, pending, key, weather, *, world="", job=""):
         if weather is None:

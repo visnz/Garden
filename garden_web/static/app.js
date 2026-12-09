@@ -1363,6 +1363,7 @@ function assignSave(save, scroll, reveal = false) {
     toggleInspiration(false);
   }
   if (state.save?.world !== save.world) {
+    state.autoInspirationClock = null;
     $("story-debug-list").replaceChildren();
     finishLiveReplies();
   } else {
@@ -1371,6 +1372,16 @@ function assignSave(save, scroll, reveal = false) {
     else if (reveal) queueLiveReplies(state.save, save);
   }
   state.save = save;
+  if (save.inspiration?.text && save.inspiration.clock !== state.autoInspirationClock) {
+    state.autoInspirationClock = save.inspiration.clock;
+    state.inspiration = {reply: save.inspiration.text};
+    const text = $("action-inspiration-text");
+    text.textContent = save.inspiration.text;
+    text.classList.remove("hint-error");
+    $("action-inspiration-note").hidden = true;
+    $("action-inspiration-generate").textContent = "换一批";
+    toggleInspiration(true);
+  }
   renderBackgroundUsage(save.background);
   for (const world of state.worlds) {
     if (world.world === save.world) world.lifecycle = save.lifecycle;
@@ -1745,6 +1756,7 @@ function renderNarrationSettings() {
   for (const key of Object.keys(narrationLabels)) $("narration-" + key).value = settings[key];
   $("narration-emoji").checked = settings.emoji;
   $("narration-status-bar").checked = settings.status_bar ?? true;
+  $("narration-auto-inspire").checked = settings.auto_inspire ?? false;
   for (const input of $("narration-form").querySelectorAll("input")) {
     input.disabled = state.save?.lifecycle === "archived";
   }

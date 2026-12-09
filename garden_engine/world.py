@@ -278,9 +278,10 @@ class Replay:
         elif op == "narration":
             operation(event, {"op", "settings"})
             settings = event["settings"]
-            operation(settings, {"length", "playfulness", "emoji"} | ({"status_bar"} if "status_bar" in settings else set()))
+            operation(settings, {"length", "playfulness", "emoji"}
+                      | {key for key in ("status_bar", "auto_inspire") if key in settings})
             if (status == "archived" or type(settings["emoji"]) is not bool
-                    or type(settings.get("status_bar", True)) is not bool
+                    or any(type(settings.get(key, False)) is not bool for key in ("status_bar", "auto_inspire"))
                     or any(type(settings[name]) is not int or not 0 <= settings[name] <= 100
                            for name in ("length", "playfulness"))):
                 raise ValueError("叙事设置需要 0–100 的整数和有效的开关")

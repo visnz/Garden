@@ -2208,6 +2208,30 @@ class GuestHTTPTests(TestCase):
         self.assertIsNone(scene["weather"])
         self.assertTrue(all(member["inner_voice"] is None for member in scene["cast"]))
 
+    def test_auto_inspire_pushes_suggestions_after_rp_turns_only_when_enabled(self):
+        owner = self.owner_cookie()
+        save = self.request("/api/save?world=trial", cookie=owner)[1]
+        self.assertIsNone(save["inspiration"])
+        status, save, _ = self.request("/api/turn", {"world": "trial", "job": "inspire-off", "kind": "rp",
+            "text": "行旅人环顾四周。", "version": save["version"]}, cookie=owner)
+        self.assertEqual(status, 200, save)
+        self.assertIsNone(save["inspiration"])
+        status, save, _ = self.request("/api/narration", {"world": "trial", "version": save["version"],
+            "settings": {"length": 50, "playfulness": 50, "emoji": False, "auto_inspire": True}}, cookie=owner)
+        self.assertEqual(status, 200, save)
+        status, save, _ = self.request("/api/turn", {"world": "trial", "job": "inspire-on", "kind": "rp",
+            "text": "行旅人喝了口热茶。", "version": save["version"]}, cookie=owner)
+        self.assertEqual(status, 200, save)
+        self.assertTrue(save["inspiration"]["text"])
+        self.assertIn("主动灵感", self.garden.screenplay("trial", omniscient=True))
+        status, save, _ = self.request("/api/narration", {"world": "trial", "version": save["version"],
+            "settings": {"length": 50, "playfulness": 50, "emoji": False, "auto_inspire": False}}, cookie=owner)
+        self.assertEqual(status, 200, save)
+        status, save, _ = self.request("/api/turn", {"world": "trial", "job": "inspire-off2", "kind": "rp",
+            "text": "行旅人望向窗外。", "version": save["version"]}, cookie=owner)
+        self.assertEqual(status, 200, save)
+        self.assertIsNone(save["inspiration"])
+
 
     def test_trial_picker_exposes_and_opens_three_valid_starters(self):
         owner = self.owner_cookie()
