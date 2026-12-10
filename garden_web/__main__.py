@@ -40,10 +40,10 @@ CATALOG_WRITES = {"personas", "persona-delete", "character-cards", "character-co
 LOG_WRITES = {"login", "logout", "reaction", "join", "shutdown", "share", "invitation", "models", "model-catalog",
               "check", "draft", "display", "create", "ooc", "queue-rp", "discard-rp", "record-failed-rp",
               "write-note", "remove-note", "move-player", "turn", "lifecycle", "narration", "routes", "background", "restore",
-              "image-settings", "illustration", "npc-card", *CATALOG_WRITES}
+              "image-settings", "illustration", "npc-card", "delete-world", *CATALOG_WRITES}
 LOG_WORLD_WRITES = {"create", "share", "ooc", "queue-rp", "discard-rp", "record-failed-rp", "write-note",
                     "remove-note", "move-player", "turn", "lifecycle", "narration", "routes", "background", "restore", "illustration",
-                    "npc-card"}
+                    "npc-card", "delete-world"}
 
 
 class StalePageToken(PermissionError):
@@ -566,6 +566,11 @@ class Handler(BaseHTTPRequestHandler):
                                sent_at=utc() if obj["kind"] == "rp" else None)
         if path == "/api/lifecycle":
             return garden.lifecycle(world, obj.get("status"), obj.get("version"))
+        if path == "/api/delete-world":
+            with access.lock:
+                if world in access.publications:
+                    raise ValueError("请先停止公开这个存档")
+            return {"worlds": garden.delete_world(world)}
         if path == "/api/narration":
             return garden.set_narration(world, obj.get("version"), obj.get("settings"))
         if path == "/api/background":

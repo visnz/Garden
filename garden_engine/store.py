@@ -97,6 +97,17 @@ class WorldStore:
                 self.insert(db, owner, world, rec)
         return replay
 
+    def delete(self, owner, world):
+        """Remove a save and its queue/receipt rows; callers enforce lifecycle and sharing rules."""
+        validate_scope(owner, world)
+        with self.connect(write=True) as db:
+            if not db.execute("SELECT 1 FROM worlds WHERE owner=? AND world=?", (owner, world)).fetchone():
+                raise NotFound("存档不存在")
+            existing = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            for table in ("queued_rp", "rp_receipts", "rp_failures", "events", "worlds"):
+                if table in existing:
+                    db.execute(f"DELETE FROM {table} WHERE owner=? AND world=?", (owner, world))
+
     def insert(self, db, owner, world, record):
         db.execute("INSERT INTO events VALUES (?,?,?,?,?)",
                    (owner, world, record["version"], record["command"], canonical(record)))

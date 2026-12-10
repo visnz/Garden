@@ -2,6 +2,7 @@
 
 import json
 import re
+import shutil
 from collections import defaultdict
 from datetime import timedelta
 from pathlib import Path
@@ -1264,6 +1265,21 @@ class Garden:
                 entries.append(("wake-anchor-" + uuid4().hex, {"op": "wall_anchor", "at": anchor.isoformat()}))
             self.store.apply_batch(OWNER, world, version, entries)
             return self.status(world)
+
+    def delete_world(self, world):
+        """Delete a non-active save, its queue rows and generated illustrations."""
+        with self.locks[world]:
+            replay = self.store.load(OWNER, world)
+            if replay.state["lifecycle"] == "active":
+                raise ValueError("请先休眠再删除存档")
+            if any(row["running"] for row in self.queue.visible(OWNER, world)):
+                raise ValueError("存档还有进行中的回合，请稍后再试")
+            name = replay.locked["mod"]["manifest"]["name"]
+            self.store.delete(OWNER, world)
+            shutil.rmtree(self.illustrations.root / checksum(world), ignore_errors=True)
+            self.diagnostics.write("service", "delete_world", "ok", world=world, name=name)
+        self.locks.pop(world, None)
+        return self.worlds()
 
     def draft_round(self, replay, key, kind, text, minutes, current):
         pending = replay_records(replay.locked, replay.events, replay.lineage)

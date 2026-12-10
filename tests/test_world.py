@@ -475,6 +475,21 @@ class StoreTests(TestCase):
         self.locked["mod"]["manifest"]["version"] = "999"
         self.assertEqual(self.admin.status("one")["mod_version"], "0.1")
 
+    def test_delete_removes_save_and_leaves_other_saves_intact(self):
+        self.store.apply("alice", "one", "public-action", 0, event())
+        self.admin.create("two", self.locked)
+        self.store.delete("alice", "one")
+        with self.assertRaises(NotFound):
+            self.store.load("alice", "one")
+        self.assertEqual(self.store.list("alice"), ["two"])
+        with self.store.connect() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM events WHERE world='one'").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM worlds WHERE world='two'").fetchone()[0], 1)
+        with self.assertRaises(NotFound):
+            self.store.delete("alice", "one")
+        self.assertEqual(self.store.load("alice", "two").locked["mod"]["manifest"]["name"],
+                         self.locked["mod"]["manifest"]["name"])
+
     def test_sleep_is_exact_and_catalog_has_no_credential_material(self):
         self.admin.lifecycle("one", "sleep", 0, "sleeping")
         before = self.admin.status("one")

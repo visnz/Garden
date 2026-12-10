@@ -275,6 +275,8 @@ function updateControls() {
   $("write-note").disabled = $("send").disabled;
   $("message").readOnly = state.busy;
   $("lifecycle").disabled = !save || save.lifecycle === "archived" || state.busy;
+  $("delete-world").disabled = !save || save.lifecycle === "active" || state.busy;
+  $("delete-world").title = save?.lifecycle === "active" ? "请先休眠再删除存档" : "";
   $("lifecycle").textContent = save?.lifecycle === "sleeping" ? "唤醒存档" : save?.lifecycle === "archived" ? "已归档" : "休眠存档";
   const shared = state.worlds.find(world => world.world === state.shared);
   $("shared-world").textContent = state.publicWorlds.length
@@ -1462,6 +1464,7 @@ async function refreshGuest() {
       list.replaceChildren(...worlds.map(world => {
         const link = element("a", world.name);
         link.href = "/?world=" + encodeURIComponent(world.world);
+        link.append(element("small", `#${saveTag(world.world)}`));
         const row = element("li");
         row.append(link);
         return row;
@@ -3604,6 +3607,22 @@ submit("note-form", async () => {
 click("lifecycle", async () => {
   const {world, version, lifecycle} = state.save;
   assignSave(await api("lifecycle", {world, version, status: lifecycle === "active" ? "sleeping" : "active"}));
+});
+click("delete-world", async () => {
+  const save = state.save;
+  if (!save) return;
+  const label = `${save.name} #${saveTag(save.world)}`;
+  const warning = `确定删除存档「${label}」吗？剧情、物品、队列和插画都会被移除，此操作不可恢复。需要的话请先下载备份。`;
+  if (!window.confirm(warning)) return;
+  await api("delete-world", {world: save.world});
+  state.save = null;
+  state.ooc = [];
+  state.catalog = null;
+  state.detail = null;
+  await refreshList();
+  renderStory();
+  updateControls();
+  notice("存档已删除。");
 });
 click("check-model", async () => {
   const profile = $("check-profile").value;

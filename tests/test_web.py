@@ -1996,6 +1996,33 @@ class GuestHTTPTests(TestCase):
         self.assertEqual([item["world"] for item in self.request("/api/guest-worlds")[1]["worlds"]], ["second"])
         self.assertEqual(self.request("/api/guest?world=second")[0], 200)
 
+    def test_delete_world_requires_owner_sleep_and_no_publication(self):
+        cookie = self.owner_cookie()
+        self.assertEqual(self.request("/api/delete-world", {"world": "trial"})[0], 401)
+        # Queue one RP so deletion also proves queued rows are cleaned up.
+        queued = self.request("/api/queue-rp", {"world": "trial", "job": "delete-cleanup",
+                                                "text": "青栗在屋里转了一圈。",
+                                                "routes": self.garden.status("trial")["routes"]}, cookie=cookie)
+        self.assertEqual(queued[0], 200)
+        # Active saves are protected.
+        self.assertIn("休眠", self.request("/api/delete-world", {"world": "trial"}, cookie=cookie)[1]["error"])
+        version = self.request("/api/save?world=trial", cookie=cookie)[1]["version"]
+        self.request("/api/lifecycle", {"world": "trial", "version": version, "status": "sleeping"}, cookie=cookie)
+        # Published saves are protected until sharing stops.
+        self.request("/api/share", {"world": "trial", "public": True}, cookie=cookie)
+        self.assertIn("停止公开", self.request("/api/delete-world", {"world": "trial"}, cookie=cookie)[1]["error"])
+        self.request("/api/share", {"world": "trial", "public": False}, cookie=cookie)
+        self.garden.create("other", "window_cat")
+        status, result, _ = self.request("/api/delete-world", {"world": "trial"}, cookie=cookie)
+        self.assertEqual(status, 200)
+        self.assertEqual([item["world"] for item in result["worlds"]], ["other"])
+        self.assertEqual(self.request("/api/save?world=trial", cookie=cookie)[0], 404)
+        self.assertEqual(self.request("/api/delete-world", {"world": "trial"}, cookie=cookie)[0], 404)
+        self.assertEqual(self.request("/api/save?world=other", cookie=cookie)[0], 200)
+        with self.garden.store.connect() as db:
+            for table in ("events", "worlds", "queued_rp", "rp_receipts", "rp_failures"):
+                self.assertEqual(db.execute(f"SELECT COUNT(*) FROM {table} WHERE world='trial'").fetchone()[0], 0)
+
     def test_reaction_is_live_only_with_cooldown_and_small_fixed_payload(self):
         cookie = self.owner_cookie()
         self.request("/api/share", {"world": "trial"}, cookie=cookie)
