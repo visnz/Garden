@@ -110,6 +110,30 @@ def model_format_error(raw):
     return "JSON 含重复字段"
 
 
+def clean_verdict(raw):
+    """Parse a world verdict; undeclared top-level extras are dropped (and reported) instead of
+    failing the whole turn. Missing or mistyped declared fields still fail."""
+    try:
+        def unique(pairs):
+            obj = dict(pairs)
+            if len(obj) != len(pairs):
+                raise ValueError("duplicate JSON key")
+            return obj
+        parsed = json.loads(raw, object_pairs_hook=unique)
+    except (TypeError, ValueError, RecursionError):
+        return None, []
+    if type(parsed) is not dict:
+        return None, []
+    dropped = sorted(key for key in parsed if key not in VERDICT and key != "split_after")
+    obj = {key: parsed[key] for key in parsed if key in VERDICT or key == "split_after"}
+    for field, expected in VERDICT.items():
+        if field not in obj or type(obj[field]) not in (expected if isinstance(expected, tuple) else (expected,)):
+            return None, dropped
+    if "split_after" in obj and type(obj["split_after"]) not in (int, type(None)):
+        return None, dropped
+    return obj, dropped
+
+
 def recovery_hint(error):
     if error.startswith("事件字段不符合契约"):
         detail = error.removeprefix("事件字段不符合契约").strip("：: ")
@@ -1069,7 +1093,11 @@ class Garden:
                 turn=world_turn, input_bytes=self.models.context_budget(route_world)), base + ":world",
                 consent=consent, output=None, accept_complete_json_at_limit=True)
             raw, weather = pop_weather(model_json(response))
-            verdict = clean_object(raw, VERDICT)
+            verdict, dropped = clean_verdict(raw)
+            if dropped:
+                self.diagnostics.write("turn", "world_validation", "skipped", world=world, job=job,
+                                       profile=route_world, validation="extra_fields",
+                                       fields="、".join(dropped)[:120])
             if not verdict:
                 self.diagnostics.write("turn", "world_validation", "error", world=world, job=job,
                                        profile=route_world, validation=model_format_error(raw))
@@ -1506,17 +1534,19 @@ class Garden:
                 input_bytes=self.models.context_budget(route_world)), base + ":world",
                 consent=consent, automated=kind == "auto", output=None, accept_complete_json_at_limit=True)
             raw, weather = pop_weather(model_json(response))
-            verdict = clean_object(raw, VERDICT)
+            verdict, dropped = clean_verdict(raw)
+            if dropped:
+                self.diagnostics.write("turn", "world_validation", "skipped", world=world, job=job,
+                                       profile=route_world, validation="extra_fields",
+                                       fields="、".join(dropped)[:120])
             if queued:
                 self.queue.require_claim(OWNER, world, *queued[:2])
-                if len(queued[2]) > 1:
-                    split = clean_object(raw, {**VERDICT, "split_after": (int, type(None))})
-                    if split:
-                        cut = split.pop("split_after")
-                        if split["decision"] == "allow" and cut is not None and 0 < cut < len(queued[2]):
-                            self.queue.split(OWNER, world, *queued, cut, max(current, utc()).timestamp())
-                            raise SupersededRP()
-                        verdict = split
+                if verdict is not None and "split_after" in verdict:
+                    cut = verdict.pop("split_after")
+                    if (len(queued[2]) > 1 and type(cut) is int and verdict["decision"] == "allow"
+                            and 0 < cut < len(queued[2])):
+                        self.queue.split(OWNER, world, *queued, cut, max(current, utc()).timestamp())
+                        raise SupersededRP()
             hidden_entities = [name for e in replay.state["entities"].values() if e["visibility"] != "public"
                                for name in [e["name"], *e["aliases"]]]
             if not verdict:
@@ -2003,7 +2033,11 @@ class Garden:
             author = actor
         else:
             raw, weather = pop_weather(model_json(answer))
-            verdict = clean_object(raw, VERDICT)
+            verdict, dropped = clean_verdict(raw)
+            if dropped:
+                self.diagnostics.write("turn", "world_validation", "skipped", world=world, job=job,
+                                       profile=profile, validation="extra_fields",
+                                       fields="、".join(dropped)[:120])
             if not verdict or verdict["decision"] != "none":
                 self.diagnostics.write("turn", "world_validation", "rejected", world=world, job=job, profile=profile)
                 raise ValueError("后台世界模型返回无效")

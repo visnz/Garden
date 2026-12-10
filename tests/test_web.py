@@ -777,6 +777,26 @@ class WebTests(TestCase):
         self.assertEqual(another["history"][-1]["speaker"], "世界")
         self.assertEqual(another["history"][-1]["text"], "窗外的风铃响了一声。")
 
+    def test_world_verdict_with_extra_fields_is_tolerated_and_logged(self):
+        def simulated(messages):
+            response = mock_story(messages)
+            if "任务与输出契约 · open_world" in messages[0]["content"]:
+                choice = response["body"]["choices"][0]["message"]
+                verdict = json.loads(choice["content"])
+                verdict["confidence"] = 0.9
+                verdict["notes"] = "模型多写的自言自语"
+                choice["content"] = json.dumps(verdict)
+            return response
+
+        self.engine.models.mock.responder = simulated
+        result = self.engine.turn("trial", "rp", "extra-fields", self.created["version"], text="青栗伸了个懒腰。")
+        self.assertTrue(any(entry["kind"] == "rp" for entry in result["history"]))
+        logged = [row for row in self.engine.diagnostics.recent()
+                  if row["action"] == "world_validation" and row["fields"].get("validation") == "extra_fields"]
+        self.assertTrue(logged)
+        self.assertIn("confidence", logged[0]["fields"]["fields"])
+        self.assertIn("notes", logged[0]["fields"]["fields"])
+
     def test_background_uses_no_real_api_for_a_save_with_real_rp(self):
         fails = FailingTransport()
         self.engine.models.adapter = fails
@@ -880,7 +900,7 @@ class WebTests(TestCase):
         profile = {"provider": "custom", "endpoint": "http://127.0.0.1:11011/v1",
                    "profile_id": "local-test", "model_id": "test"}
         models.save({**profile, "key": "synthetic-local-key"})
-        self.assertEqual(models.context_budget("local-test"), 16_128)
+        self.assertEqual(models.context_budget("local-test"), 49_152)
         prompt = [{"role": "user", "content": "窗" * 5700}]
         response = {"status": 200, "seconds": 0, "body": {"choices": [
             {"message": {"content": "OK"}, "finish_reason": "stop"}]}}
@@ -895,7 +915,7 @@ class WebTests(TestCase):
             self.assertEqual(models.call("local-test", prompt, "expanded-rp", consent=True), "OK")
         resumed = Garden(Path.cwd(), self.folder, vault=models.vault)
         configured = next(model for model in resumed.models.public()["models"] if model["id"] == "local-test")
-        self.assertEqual((configured["web_input_kib"], configured["default_input_bytes"]), (24, 31488))
+        self.assertEqual((configured["web_input_kib"], configured["default_input_bytes"]), (24, 129_792))
         with self.assertRaisesRegex(ValueError, "正整数"):
             resumed.models.save({**profile, "web_input_kib": 0})
         reset = resumed.models.save({**profile, "web_input_kib": None})

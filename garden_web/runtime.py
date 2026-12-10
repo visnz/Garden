@@ -31,7 +31,7 @@ def utc():
     return datetime.now(timezone.utc)
 
 
-PROMPT_TARGET_BYTES = 16_128
+PROMPT_TARGET_BYTES = 49_152
 DRAFT_CHECK_SECONDS = 600
 DEFAULT_SCENE_OUTPUT = 1024
 
@@ -389,7 +389,7 @@ class Models:
         else:
             model = {"provider": provider_id, "model_id": model_id, "version": model_id,
                      "capabilities": ["text"],
-                     "context_limit": 32768, "timeout_seconds": 60, "max_output": 512, "currency": "CNY",
+                     "context_limit": 131072, "timeout_seconds": 60, "max_output": 512, "currency": "CNY",
                      "price_date": utc().date().isoformat(), "price_source": "价格待配置",
                      "tariff": "standard", "tiers": []}
         if type(obj.get("json_mode")) is bool:
