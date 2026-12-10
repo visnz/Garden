@@ -617,7 +617,8 @@
               </div>
               <label class="check"><input id="json-mode" type="checkbox" checked>支持 JSON 模式</label>
               <div class="row"><label class="check"><input id="prompt-review" type="checkbox">中转站提示词审查</label><button class="info-button" type="button" aria-label="中转站提示词审查说明" data-info="为当前接入审查发往网关和模型返回的文字。命中注入特征（覆盖指令、冒充系统角色、套取提示词、夹带凭据、要求执行命令、索取凭据、陌生链接）时在诊断日志留档，只记录特征类型和位置，不保存原文、不拦截请求；Garden 始终只按结构化契约校验模型返回。适合中转网关，按接入分别开关。">i</button></div>
-              <div class="row"><button class="primary">保存接入</button><button id="check-draft" class="secondary">测试当前填写</button><span id="key-state" class="muted" aria-live="polite"></span></div>
+              <div class="row"><button id="save-model" class="primary" disabled>保存接入</button><button id="check-draft" class="secondary">测试当前填写</button><span id="key-state" class="muted" aria-live="polite"></span></div>
+              <p id="model-test-state" class="muted" role="status">测试通过后可保存档位。</p>
             </form>
             <div class="row check-call"><label>已保存档位<select id="check-profile"></select></label><button id="check-model" class="secondary">测试所选档位</button></div>
           </div>

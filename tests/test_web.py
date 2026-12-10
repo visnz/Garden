@@ -1631,6 +1631,7 @@ class GuestHTTPTests(TestCase):
         with patch.object(models.adapter, "complete", return_value=response) as complete:
             self.assertEqual(self.request("/api/check", {"draft": draft, "consent": True})[0], 401)
             self.assertEqual(self.request("/api/check", {"draft": draft}, cookie=cookie)[0], 400)
+            self.assertEqual(self.request("/api/models", draft, cookie=cookie)[0], 400)
             complete.assert_not_called()
 
             status, checked, _ = self.request("/api/check", {"draft": draft, "consent": True}, cookie=cookie)
@@ -1643,12 +1644,20 @@ class GuestHTTPTests(TestCase):
             self.assertEqual(body["response_format"], {"type": "json_object"})
             self.assertFalse(models.file.exists())
             self.assertEqual(models.vault.read(), {})
+            self.assertEqual(self.request("/api/models", {**draft, "model_id": "different"}, cookie=cookie)[0], 400)
+            self.assertEqual(self.request("/api/models", {**draft, "key": "different"}, cookie=cookie)[0], 400)
+            self.assertEqual(self.request("/api/models", {**draft, "json_mode": False}, cookie=cookie)[0], 400)
+            status, _, other_session = self.request("/api/login", {"password": self.password})
+            self.assertEqual(status, 200)
+            self.assertEqual(self.request("/api/models", draft, cookie=other_session.split(";", 1)[0])[0], 400)
+            complete.assert_called_once()
 
             status, saved, _ = self.request("/api/models", draft, cookie=cookie)
             self.assertEqual(status, 200, saved)
             self.assertTrue(saved["providers"]["custom"]["has_key"])
             self.assertIn(draft["profile_id"], {item["id"] for item in saved["models"]})
             self.assertNotIn(draft["key"], json.dumps(saved))
+            self.assertEqual(self.request("/api/models", draft, cookie=cookie)[0], 400)
 
             wrong_address = {**draft, "endpoint": "https://other.invalid/v1", "key": ""}
             status, rejected, _ = self.request("/api/check", {"draft": wrong_address, "consent": True}, cookie=cookie)
@@ -1662,13 +1671,32 @@ class GuestHTTPTests(TestCase):
             self.assertEqual(checked["model_id"], draft["model_id"])
             self.assertEqual(checked["usage"]["api_calls"], 2)
 
+    def test_failed_draft_test_clears_permission_without_creating_a_profile(self):
+        cookie = self.owner_cookie()
+        models = self.garden.models
+        draft = {"provider": "custom", "profile_id": "candidate", "model_id": "demo",
+                 "endpoint": "https://example.invalid/v1", "key": "synthetic-retry-key", "json_mode": True}
+        response = {"status": 200, "seconds": 0, "body": {"choices": [
+            {"message": {"content": '{"ok":true}'}, "finish_reason": "stop"},
+        ]}}
+        with patch.object(models.adapter, "complete", return_value=response):
+            self.assertEqual(self.request("/api/check", {"draft": draft, "consent": True}, cookie=cookie)[0], 200)
+        failure = {"status": 503, "seconds": 0, "body": {}}
+        with patch.object(models.adapter, "complete", return_value=failure) as complete:
+            self.assertEqual(self.request("/api/check", {"draft": draft, "consent": True}, cookie=cookie)[0], 400)
+            self.assertEqual(self.request("/api/models", draft, cookie=cookie)[0], 400)
+            complete.assert_called_once()
+        self.assertFalse(models.file.exists())
+        self.assertEqual(models.vault.read(), {})
+        self.assertNotIn("candidate", self.garden.models.config["models"])
+
     def test_gateway_catalog_and_separate_routes_share_the_saved_address_and_key(self):
         cookie = self.owner_cookie()
         models = self.garden.models
         gateway = {"provider": "custom", "endpoint": "https://example.invalid/v1"}
         key = "synthetic-gateway-key"
         sonnet = {**gateway, "profile_id": "sonnet", "model_id": "claude-sonnet-4-6", "key": key}
-        self.assertEqual(self.request("/api/models", sonnet, cookie=cookie)[0], 200)
+        models.save(sonnet)
 
         reply = {"status": 200, "body": {"data": [{"id": "claude-sonnet-4-6"}, {"id": "other/model"},
                                                   {"id": "other/model"}, {"id": key}, {}, 3]}}
@@ -1684,7 +1712,12 @@ class GuestHTTPTests(TestCase):
         self.assertNotIn("other/model", {item["model_id"] for item in models.public()["models"]})
 
         other = {**gateway, "profile_id": "other-model", "model_id": "other/model"}
-        status, saved, _ = self.request("/api/models", other, cookie=cookie)
+        response = {"status": 200, "seconds": 0, "body": {"choices": [
+            {"message": {"content": "OK"}, "finish_reason": "stop"},
+        ]}}
+        with patch.object(models.adapter, "complete", return_value=response):
+            self.assertEqual(self.request("/api/check", {"draft": other, "consent": True}, cookie=cookie)[0], 200)
+            status, saved, _ = self.request("/api/models", other, cookie=cookie)
         self.assertEqual(status, 200, saved)
         self.assertTrue({"sonnet", "other-model"} <= {item["id"] for item in saved["models"]})
         world = "trial"
@@ -1706,7 +1739,7 @@ class GuestHTTPTests(TestCase):
         cookie = self.owner_cookie()
         gateway = {"provider": "custom", "endpoint": "https://example.invalid/v1", "key": "synthetic-image-key",
                    "profile_id": "text-model", "model_id": "text-only"}
-        self.assertEqual(self.request("/api/models", gateway, cookie=cookie)[0], 200)
+        self.garden.models.save(gateway)
         text_config = self.garden.models.config
         settings = {"provider": "custom", "model_id": "image-model", "size": "1200x600", "request_base64": True}
         code, saved, _ = self.request("/api/image-settings", settings, cookie=cookie)
