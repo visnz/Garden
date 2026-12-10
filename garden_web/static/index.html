@@ -25,10 +25,12 @@
       <div class="empty-copy">
         <h1>箱庭观览</h1>
         <p id="guest-empty-message">正在查看是否有开放的世界。</p>
+        <ul id="guest-world-list" class="guest-world-list" aria-label="公开存档" hidden></ul>
       </div>
     </section>
     <section id="guest-world" class="guest-world" hidden>
       <header>
+        <a id="guest-back" class="quiet" href="/" hidden>返回观览首页</a>
         <p id="guest-clock" class="muted"></p>
         <h1 id="guest-title"></h1>
       </header>
@@ -578,7 +580,7 @@
           <div class="row">
             <label>观览存档<select id="share-world"></select></label>
             <button id="share-current" class="secondary">公开所选存档</button>
-            <button id="stop-sharing" class="quiet" hidden>停止公开</button>
+            <button id="stop-sharing" class="quiet" hidden>停止公开所选存档</button>
           </div>
           <div class="invite-panel">
             <p id="invite-status" class="muted"></p>

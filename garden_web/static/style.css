@@ -161,6 +161,9 @@ input[type="checkbox"]{accent-color:var(--deep);margin:0}
 .guest-page{width:min(920px,100%);margin:0 auto;flex:1;min-height:0;display:flex;flex-direction:column;padding-block:clamp(.85rem,3vw,2rem) max(1rem,env(safe-area-inset-bottom))}
 .guest-world{flex:1;min-height:0;display:flex;flex-direction:column}
 .guest-world h1{overflow-wrap:anywhere}
+.guest-world-list{display:grid;gap:.65rem;padding:0;margin:1rem 0 0;list-style:none;text-align:left}
+.guest-world-list a{display:block;padding:.7rem 1rem;border:1px solid currentColor;border-radius:.6rem;overflow-wrap:anywhere}
+#guest-back{display:inline-block;margin-bottom:.6rem}
 .emoji-dock{display:flex;flex-wrap:wrap;gap:.5rem;padding:.7rem;border:1px solid var(--line);border-radius:12px;background:var(--white)}
 .emoji-dock button{font-size:1.3rem;min-width:2.7rem;padding:.35rem .55rem}
 dialog{width:min(25rem,calc(100% - 2rem));color:var(--ink);border:1px solid var(--line);border-radius:14px;padding:1.35rem;box-shadow:0 20px 60px #12345632}

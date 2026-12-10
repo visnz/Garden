@@ -53,7 +53,10 @@ class Access:
         self.reaction_times = deque(maxlen=6)
         self.failed_logins = []
         self.invitation = None
-        self.shared = json.loads(self.sharing.read_text(encoding="utf-8")) if self.sharing.is_file() else None
+        saved = json.loads(self.sharing.read_text(encoding="utf-8")) if self.sharing.is_file() else None
+        legacy = [saved] if saved else []
+        self.publications = {item["world"]: item for item in (saved or {}).get("publications", legacy)}
+        self.shared = self.publications.get((saved or {}).get("world"))
 
     def credentials(self):
         if not self.password.is_file():
@@ -112,12 +115,28 @@ class Access:
             with closing(sqlite3.connect(self.session_db)) as db, db:
                 db.execute("DELETE FROM owner_sessions WHERE digest=?", (digest,))
 
-    def share(self, world):
+    def share(self, world, *, public=None, name=None):
         with self.lock:
-            selection = {"world": world, "view": token_urlsafe(16)} if world else None
-            atomic_text(self.sharing, json.dumps(selection))
+            publications = dict(self.publications) if public is not None else {}
+            selection = self.shared if public is not None else None
+            if world is not None and public is not False:
+                selection = publications.get(world) or {"world": world, "view": token_urlsafe(16), "name": name}
+                publications[world] = selection
+            elif public is False:
+                removed = publications.pop(world, None)
+                if removed == selection:
+                    selection = next(reversed(publications.values()), None)
+            saved = {**selection, "publications": list(publications.values())} if selection else None
+            atomic_text(self.sharing, json.dumps(saved, ensure_ascii=False))
+            if self.shared != selection:
+                self.invitation = None
+            self.publications = publications
             self.shared = selection
-            self.invitation = None
+            return {"shared": selection["world"] if selection else None, "public_worlds": sorted(publications)}
+
+    def publication(self, world=None):
+        with self.lock:
+            return self.shared if world is None else self.publications.get(world)
 
     def invite_status(self):
         with self.lock:
@@ -156,11 +175,12 @@ class Access:
         with self.lock:
             self.listeners.discard(listener)
 
-    def react(self, view, emoji):
+    def react(self, view, emoji, *, invited=False):
         if type(emoji) is not str or emoji not in REACTIONS:
             raise ValueError("请选择页面提供的表情")
         with self.lock:
-            if not self.shared or view != self.shared["view"]:
+            publications = (self.shared,) if invited else self.publications.values()
+            if not any(item and view == item["view"] for item in publications):
                 raise ValueError("观览内容已变更，请刷新页面")
             now = monotonic()
             while self.reaction_times and now - self.reaction_times[0] >= 15:
