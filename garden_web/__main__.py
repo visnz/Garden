@@ -20,7 +20,7 @@ from uuid import uuid4
 from garden_engine.backup import LIMIT, pack_save
 from garden_engine.store import NotFound, validate_scope
 
-from .access import INVITE_SECONDS, REACTIONS, SESSION_SECONDS, Access, LoginRequired, TooFrequent, cookie_value
+from .access import INVITE_SECONDS, REACTIONS, SESSION_SECONDS, Access, LoginRequired, TooFrequent, cookie_value, session_digest
 from .authoring import MAX_DRAFT_BODY, character_draft
 from .card_assets import MAX_UPLOAD_BODY
 from .catalog import MAX_CATALOG_BODY
@@ -122,16 +122,33 @@ class LocalServer(BoundedServer):
     def control_file(self):
         return self.garden.data / f"control-{self.server_address[1]}.token"
 
-    def guest(self):
+    def guest_directory(self):
+        entries = []
+        with self.access.lock:
+            for world, publication in sorted(self.access.publications.items()):
+                name = publication.get("name")
+                if name is None:
+                    try:
+                        name = self.garden.guest_view(world)["name"]
+                    except NotFound:
+                        continue
+                entries.append({"world": world, "name": name})
+        return {"worlds": entries}
+
+    def guest(self, world=None):
         with self.guest_lock:
-            shared = self.access.shared
+            shared = self.access.publication(world)
             if shared is None:
+                if world is not None:
+                    raise NotFound()
                 self.guest_snapshot = (None, 0, None)
                 return {"world": None, "view": None, "reactions": REACTIONS, "timezone": self.garden.display_timezone}
             view, deadline, snapshot = self.guest_snapshot
             if view != shared["view"] or monotonic() >= deadline:
                 snapshot = self.garden.guest_view(shared["world"])
-                if self.access.shared != shared:
+                if self.access.publication(world) != shared:
+                    if world is not None:
+                        raise NotFound()
                     self.guest_snapshot = (None, 0, None)
                     return {"world": None, "view": None, "reactions": REACTIONS, "timezone": self.garden.display_timezone}
                 self.guest_snapshot = (shared["view"], monotonic() + 2, snapshot)
@@ -374,12 +391,16 @@ class Handler(BaseHTTPRequestHandler):
             result = {"token": self.server.token, "owner": owner, "configured": access.password.is_file(),
                       "timezone": garden.display_timezone}
             if owner:
-                shared = access.shared
-                result.update(worlds=garden.worlds(), demos=garden.demos(), personas=garden.personas(), shared=shared["world"] if shared else None,
-                              invite_seconds=access.invite_status())
+                with access.lock:
+                    shared = access.shared
+                    result.update(shared=shared["world"] if shared else None, public_worlds=sorted(access.publications),
+                                  invite_seconds=access.invite_status())
+                result.update(worlds=garden.worlds(), demos=garden.demos(), personas=garden.personas())
             return result
         if path == "/api/guest":
-            return self.server.guest()
+            return self.server.guest(query.get("world"))
+        if path == "/api/guest-worlds":
+            return self.server.guest_directory()
         self.require_owner()
         if path == "/api/server-log":
             log = garden.server_log()
@@ -481,11 +502,15 @@ class Handler(BaseHTTPRequestHandler):
             return {"ok": True}
         if path == "/api/share":
             world = obj.get("world")
+            public = obj.get("public")
+            if "public" in obj and (type(public) is not bool or world is None):
+                raise ValueError("请选择存档及公开状态")
+            name = None
             if world is not None:
                 validate_scope(OWNER, world)
-                garden.store.load(OWNER, world)
-            access.share(world)
-            return {"shared": world}
+                replay = garden.store.load(OWNER, world)
+                name = replay.locked["mod"]["manifest"]["name"]
+            return access.share(world, public=public, name=name)
         if path == "/api/invitation":
             if obj.get("enabled") is True:
                 return self.server.issue_invitation()
@@ -494,14 +519,14 @@ class Handler(BaseHTTPRequestHandler):
                 return {"expires_in": 0}
             raise ValueError("请选择生成或撤销邀请")
         if path == "/api/models":
-            return garden.models.save(obj)
+            return garden.models.save(obj, owner_session=session_digest(self.owner_token()))
         if path == "/api/image-settings":
             return garden.illustrations.configure(obj)
         if path == "/api/model-catalog":
             return {"models": garden.models.catalog(obj)}
         if path == "/api/check":
             return garden.models.check(obj.get("profile", "mock"), draft=obj.get("draft"),
-                                       consent=obj.get("consent") is True)
+                                       consent=obj.get("consent") is True, owner_session=session_digest(self.owner_token()))
         if path == "/api/draft":
             return garden.save_draft(obj.get("kind"), obj.get("text"), obj.get("public_profile"))
         if path.removeprefix("/api/") in CATALOG_WRITES:
@@ -627,7 +652,7 @@ class InviteHandler(Handler):
         with access.lock:
             if not access.invite_remaining(cookie_value(self.headers, self.server.cookie)):
                 raise LoginRequired("邀请链接已失效，请向主人索取新链接")
-            access.react(data.get("view"), data.get("emoji"))
+            access.react(data.get("view"), data.get("emoji"), invited=True)
             return {"ok": True}
 
 

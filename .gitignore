@@ -2,6 +2,8 @@
 .env.*
 !.env.example
 profiles.local.json
+credentials.linux.json
+.garden-credentials-*
 reports/
 __pycache__/
 *.py[cod]

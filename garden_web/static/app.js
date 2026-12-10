@@ -4,10 +4,11 @@ const $ = id => document.getElementById(id);
 const state = {token: "", owner: false, worlds: [], demos: [], save: null, shared: null, settings: null,
   view: "featured", collection: "directory", catalog: null, detail: null, ooc: [],
   collectionPrefs: null, marks: new Map(), markStamp: "", relativeTime: false,
-  busy: false, guestView: null, guestStamp: null,
+  busy: false, guestView: null, guestStamp: null, guestDirectoryStamp: null, publicWorlds: [],
   inspiration: null,
   invitationEntry: false, inviteUntil: 0, inviteLink: ""};
 const labels = {active: "运行中", sleeping: "休眠中", archived: "已归档"};
+let modelDraftVerified = false;
 const wallTime = {hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23"};
 let displayTimezone;
 let timeFormat;
@@ -201,7 +202,7 @@ async function api(path, body, options = {}, refreshed = false) {
   }
   if (!response.ok) {
     if (response.status === 401 && state.owner && !options.preserveDraft) window.location.reload();
-    throw new Error(result.error ?? "请求失败");
+    throw Object.assign(new Error(result.error ?? "请求失败"), {status: response.status});
   }
   return result;
 }
@@ -258,6 +259,7 @@ function updateClock() {
 }
 
 function updateControls() {
+  $("save-model").disabled = state.busy || !modelDraftVerified;
   const save = state.save;
   const inactive = !save || save.lifecycle !== "active";
   $("save-settings").disabled = !save || state.busy;
@@ -275,10 +277,13 @@ function updateControls() {
   $("lifecycle").disabled = !save || save.lifecycle === "archived" || state.busy;
   $("lifecycle").textContent = save?.lifecycle === "sleeping" ? "唤醒存档" : save?.lifecycle === "archived" ? "已归档" : "休眠存档";
   const shared = state.worlds.find(world => world.world === state.shared);
-  $("shared-world").textContent = shared ? "当前公开 · " + shared.name : "尚未开放存档。";
+  $("shared-world").textContent = state.publicWorlds.length
+    ? `已开放 ${state.publicWorlds.length} 个存档` : "尚未开放存档。";
   const shareWorld = $("share-world").value;
-  $("share-current").disabled = !shareWorld || shareWorld === state.shared || state.busy;
-  $("stop-sharing").hidden = !state.shared;
+  const published = state.publicWorlds.includes(shareWorld);
+  $("share-current").disabled = !shareWorld || published || state.busy;
+  $("stop-sharing").hidden = !published;
+  $("stop-sharing").disabled = state.busy;
   const activeInvite = state.inviteUntil > Date.now();
   $("create-invite").textContent = activeInvite ? "重新生成本机测试邀请" : "生成本机测试邀请";
   $("create-invite").disabled = !shared || state.busy;
@@ -310,7 +315,8 @@ function renderWorlds() {
   }));
   const picker = $("share-world");
   const chosen = picker.value || state.shared;
-  picker.replaceChildren(...state.worlds.map(world => new Option(`${world.name} #${saveTag(world.world)}`, world.world)));
+  picker.replaceChildren(...state.worlds.map(world => new Option(
+    `${world.name} #${saveTag(world.world)}${state.publicWorlds.includes(world.world) ? "（已公开）" : ""}`, world.world)));
   if (state.worlds.some(world => world.world === chosen)) picker.value = chosen;
 }
 
@@ -1440,18 +1446,50 @@ async function refreshList() {
   state.demos = initial.demos ?? [];
   state.personas = initial.personas ?? [];
   state.shared = initial.shared;
+  state.publicWorlds = initial.public_worlds ?? [];
   state.inviteUntil = initial.invite_seconds ? Date.now() + initial.invite_seconds * 1000 : 0;
   renderWorlds();
 }
 
 async function refreshGuest() {
-  const {world, view, reactions, invite_required, timezone} = await api("guest");
+  const requested = new URLSearchParams(window.location.search).get("world");
+  if (!state.invitationEntry && requested === null) {
+    const {worlds} = await api("guest-worlds");
+    if (state.owner) return;
+    const list = $("guest-world-list");
+    const stamp = JSON.stringify(worlds);
+    if (state.guestDirectoryStamp !== stamp) {
+      list.replaceChildren(...worlds.map(world => {
+        const link = element("a", world.name);
+        link.href = "/?world=" + encodeURIComponent(world.world);
+        const row = element("li");
+        row.append(link);
+        return row;
+      }));
+      state.guestDirectoryStamp = stamp;
+    }
+    list.hidden = !worlds.length;
+    $("guest-empty-message").textContent = worlds.length ? "选择一个公开存档。" : "主人还没有开放观览。";
+    return;
+  }
+  let result;
+  try {
+    result = await api(state.invitationEntry ? "guest" : "guest?world=" + encodeURIComponent(requested));
+  } catch (error) {
+    if (!state.invitationEntry && error.status === 404) {
+      window.location.replace("/");
+      return;
+    }
+    throw error;
+  }
+  const {world, view, reactions, invite_required, timezone} = result;
   if (state.owner) return;
   if (timezone) setDisplayTimezone(timezone);
   $("guest-empty-message").textContent = invite_required
     ? "请使用主人发来的有效邀请链接。"
     : "主人还没有开放观览。";
   $("guest-world").hidden = !world;
+  $("guest-back").hidden = state.invitationEntry;
   $("guest-empty").hidden = Boolean(world);
   if (view !== state.guestView) {
     $("guest-emoji").replaceChildren(...Object.entries(reactions).map(([emoji, label]) => {
@@ -1796,6 +1834,7 @@ function showProvider(profileId) {
 }
 
 function showProviderProfile() {
+  resetModelTest();
   const profile = state.settings.models.find(item => item.id === $("provider-profile").value);
   $("profile-id").value = profile?.id ?? "";
   $("profile-id").readOnly = Boolean(profile);
@@ -3412,15 +3451,19 @@ submit("login-form", async () => {
 });
 $("share-world").addEventListener("change", updateControls);
 click("share-current", async () => {
-  const result = await api("share", {world: $("share-world").value});
+  const result = await api("share", {world: $("share-world").value, public: true});
+  if (state.shared !== result.shared) clearInvitation();
   state.shared = result.shared;
-  clearInvitation();
+  state.publicWorlds = result.public_worlds;
+  renderWorlds();
   notice("访客现在可以查看这个存档的公开动态。");
 });
 click("stop-sharing", async () => {
-  const result = await api("share", {world: null});
+  const result = await api("share", {world: $("share-world").value, public: false});
+  if (state.shared !== result.shared) clearInvitation();
   state.shared = result.shared;
-  clearInvitation();
+  state.publicWorlds = result.public_worlds;
+  renderWorlds();
   notice("观览已关闭。");
 });
 click("create-invite", async () => {
@@ -3708,6 +3751,15 @@ async function checkModel(input) {
   notice(result.model_id + (input.draft ? " 测试通过。点击保存接入后可用于存档。" : " 连接测试通过。"));
 }
 
+function resetModelTest() {
+  modelDraftVerified = false;
+  $("save-model").disabled = true;
+  $("model-test-state").textContent = "测试通过后可保存档位。";
+}
+
+$("model-form").addEventListener("input", resetModelTest);
+$("model-form").addEventListener("change", resetModelTest);
+
 let imageConfigured = false;
 let imageProviders = {};
 
@@ -3790,7 +3842,7 @@ submit("illustration-form", async () => {
   if (state.save?.world === world && state.detail?.entity.id === entry) state.detail.illustrated = true;
 });
 
-submit("model-form", async button => {
+function modelDraft() {
   const inputLimit = $("model-input-limit");
   const draft = {
     ...modelConnection(), profile_id: $("profile-id").value.trim(),
@@ -3800,18 +3852,35 @@ submit("model-form", async button => {
   };
   const label = $("provider-label").value.trim();
   if (label) draft.provider_label = label;
+  return draft;
+}
+
+submit("model-form", async button => {
+  const draft = modelDraft();
   if (button?.id === "check-draft") {
-    if (consent([draft.provider])) await checkModel({draft});
+    if (!consent([draft.provider])) return;
+    resetModelTest();
+    await checkModel({draft});
+    if (JSON.stringify(modelDraft()) === JSON.stringify(draft)) {
+      modelDraftVerified = true;
+      $("save-model").disabled = false;
+      $("model-test-state").textContent = "当前配置测试通过，可以保存。";
+    }
     return;
   }
-  const saved = await api("models", draft);
+  if (!modelDraftVerified) throw new Error("请先测试当前填写。");
+  let saved;
+  try {
+    saved = await api("models", draft);
+  } finally {
+    resetModelTest();
+  }
   const stillEditing = modelConnection().provider === draft.provider && $("profile-id").value.trim() === draft.profile_id;
   const selectedProvider = $("provider").value;
   renderSettings(saved, false, draft.profile_id);
-  const provider = saved.providers[draft.provider];
   renderProviders(stillEditing ? draft.provider : selectedProvider);
   if (stillEditing) showProvider(draft.profile_id);
-  notice(provider.has_key ? "接入已保存。可在当前存档为角色和世界选择此档位。" : "档位已保存。请填写当前地址的 Key 后再测试。");
+  notice("接入已保存。可在当前存档选择此档位。");
 });
 $("display-timezone").addEventListener("change", event => {
   const input = event.currentTarget;
@@ -3942,6 +4011,7 @@ operation(null, async () => {
   state.demos = initial.demos ?? [];
   state.personas = initial.personas ?? [];
   state.shared = initial.shared;
+  state.publicWorlds = initial.public_worlds ?? [];
   state.inviteUntil = initial.invite_seconds ? Date.now() + initial.invite_seconds * 1000 : 0;
   $("owner-nav").hidden = false;
   $("owner-shell").hidden = false;
