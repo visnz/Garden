@@ -8,6 +8,7 @@ const state = {token: "", owner: false, worlds: [], demos: [], save: null, share
   inspiration: null,
   invitationEntry: false, inviteUntil: 0, inviteLink: ""};
 const labels = {active: "运行中", sleeping: "休眠中", archived: "已归档"};
+let modelDraftVerified = false;
 const wallTime = {hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23"};
 let displayTimezone;
 let timeFormat;
@@ -258,6 +259,7 @@ function updateClock() {
 }
 
 function updateControls() {
+  $("save-model").disabled = state.busy || !modelDraftVerified;
   const save = state.save;
   const inactive = !save || save.lifecycle !== "active";
   $("save-settings").disabled = !save || state.busy;
@@ -1828,6 +1830,7 @@ function showProvider(profileId) {
 }
 
 function showProviderProfile() {
+  resetModelTest();
   const profile = state.settings.models.find(item => item.id === $("provider-profile").value);
   $("profile-id").value = profile?.id ?? "";
   $("profile-id").readOnly = Boolean(profile);
@@ -3744,6 +3747,15 @@ async function checkModel(input) {
   notice(result.model_id + (input.draft ? " 测试通过。点击保存接入后可用于存档。" : " 连接测试通过。"));
 }
 
+function resetModelTest() {
+  modelDraftVerified = false;
+  $("save-model").disabled = true;
+  $("model-test-state").textContent = "测试通过后可保存档位。";
+}
+
+$("model-form").addEventListener("input", resetModelTest);
+$("model-form").addEventListener("change", resetModelTest);
+
 let imageConfigured = false;
 let imageProviders = {};
 
@@ -3826,7 +3838,7 @@ submit("illustration-form", async () => {
   if (state.save?.world === world && state.detail?.entity.id === entry) state.detail.illustrated = true;
 });
 
-submit("model-form", async button => {
+function modelDraft() {
   const inputLimit = $("model-input-limit");
   const draft = {
     ...modelConnection(), profile_id: $("profile-id").value.trim(),
@@ -3836,18 +3848,35 @@ submit("model-form", async button => {
   };
   const label = $("provider-label").value.trim();
   if (label) draft.provider_label = label;
+  return draft;
+}
+
+submit("model-form", async button => {
+  const draft = modelDraft();
   if (button?.id === "check-draft") {
-    if (consent([draft.provider])) await checkModel({draft});
+    if (!consent([draft.provider])) return;
+    resetModelTest();
+    await checkModel({draft});
+    if (JSON.stringify(modelDraft()) === JSON.stringify(draft)) {
+      modelDraftVerified = true;
+      $("save-model").disabled = false;
+      $("model-test-state").textContent = "当前配置测试通过，可以保存。";
+    }
     return;
   }
-  const saved = await api("models", draft);
+  if (!modelDraftVerified) throw new Error("请先测试当前填写。");
+  let saved;
+  try {
+    saved = await api("models", draft);
+  } finally {
+    resetModelTest();
+  }
   const stillEditing = modelConnection().provider === draft.provider && $("profile-id").value.trim() === draft.profile_id;
   const selectedProvider = $("provider").value;
   renderSettings(saved, false, draft.profile_id);
-  const provider = saved.providers[draft.provider];
   renderProviders(stillEditing ? draft.provider : selectedProvider);
   if (stillEditing) showProvider(draft.profile_id);
-  notice(provider.has_key ? "接入已保存。可在当前存档为角色和世界选择此档位。" : "档位已保存。请填写当前地址的 Key 后再测试。");
+  notice("接入已保存。可在当前存档选择此档位。");
 });
 $("display-timezone").addEventListener("change", event => {
   const input = event.currentTarget;

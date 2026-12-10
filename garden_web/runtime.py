@@ -10,9 +10,12 @@ import sys
 from contextlib import closing
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+from hmac import compare_digest, digest
 from pathlib import Path
+from secrets import token_bytes
 from tempfile import NamedTemporaryFile
 from threading import RLock
+from time import monotonic
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -29,6 +32,7 @@ def utc():
 
 
 PROMPT_TARGET_BYTES = 16_128
+DRAFT_CHECK_SECONDS = 600
 
 
 def default_input_budget(model, output):
@@ -212,6 +216,8 @@ class Models:
         else:
             self.vault = KeyVault(self.root / "credentials.dpapi.json")
         self.lock = RLock()
+        self.draft_checks = {}
+        self.draft_check_key = token_bytes(32)
         self.mock = MockProvider(mock_responder)
         self.adapter = adapter or OpenAICompatibleProvider()
         self.diagnostics = diagnostics
@@ -259,16 +265,29 @@ class Models:
                                for key, model in self.config["models"].items()],
                     "usage": self.usage()}
 
-    def save(self, obj):
+    def draft_fingerprint(self, profile, connection):
+        return digest(self.draft_check_key, encode((profile, connection)).encode(), "sha256")
+
+    def save(self, obj, *, owner_session=None):
         with self.lock:
             config = deepcopy(self.config)
             provider_id = obj.get("provider")
             key = self.update_provider(config, provider_id, obj)
+            if owner_session is not None:
+                profile = obj["profile_id"]
+                checked = self.draft_checks.get(owner_session)
+                if not checked or checked[0] <= monotonic() or checked[1] is None:
+                    raise ValueError("请先测试当前填写，测试通过后才能保存档位。")
+                connection = self.connection(config, profile, key)
+                if not compare_digest(checked[1], self.draft_fingerprint(profile, connection)):
+                    raise ValueError("模型配置已变化，请重新测试后保存。")
             if key:
                 self.vault.put(provider_id, config["providers"][provider_id]["base_url"], key)
             settings = {**self.settings, "profiles": config}
             atomic_text(self.file, encode(settings))
             self.config, self.settings = config, settings
+            if owner_session is not None:
+                self.draft_checks.pop(owner_session, None)
             return self.public()
 
     def update_provider(self, config, provider_id, obj):
@@ -525,13 +544,20 @@ class Models:
             raise ValueError(f"{profile} · {failure_detail(raw, result, key)}")
         return result["content"]
 
-    def check(self, profile, *, draft=None, consent=False):
+    def check(self, profile, *, draft=None, consent=False, owner_session=None):
         mock = draft is None and profile == "mock"
         if not mock and not consent:
             raise ValueError("真实模型目前只支持已确认的手动调用")
         with self.lock:
             connection = None
+            pending = None
             if draft is not None:
+                if owner_session is not None:
+                    now = monotonic()
+                    self.draft_checks = {session: checked for session, checked in self.draft_checks.items()
+                                         if checked[0] > now and session != owner_session}
+                    pending = (now + DRAFT_CHECK_SECONDS, None)
+                    self.draft_checks[owner_session] = pending
                 if type(draft) is not dict:
                     raise ValueError("接入表单内容无效")
                 config = deepcopy(self.config)
@@ -553,4 +579,9 @@ class Models:
                 valid = False
             if not valid:
                 raise ValueError("接口已响应，但没有返回 JSON 对象。若供应商不支持 JSON 模式，请取消勾选后重试。")
+        if pending is not None:
+            with self.lock:
+                if self.draft_checks.get(owner_session) is pending:
+                    self.draft_checks[owner_session] = (monotonic() + DRAFT_CHECK_SECONDS,
+                                                        self.draft_fingerprint(profile, connection))
         return {"ok": True, "model_id": model_id, "usage": self.usage()}

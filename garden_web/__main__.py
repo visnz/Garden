@@ -20,7 +20,7 @@ from uuid import uuid4
 from garden_engine.backup import LIMIT, pack_save
 from garden_engine.store import NotFound, validate_scope
 
-from .access import INVITE_SECONDS, REACTIONS, SESSION_SECONDS, Access, LoginRequired, TooFrequent, cookie_value
+from .access import INVITE_SECONDS, REACTIONS, SESSION_SECONDS, Access, LoginRequired, TooFrequent, cookie_value, session_digest
 from .authoring import MAX_DRAFT_BODY, character_draft
 from .card_assets import MAX_UPLOAD_BODY
 from .catalog import MAX_CATALOG_BODY
@@ -519,14 +519,14 @@ class Handler(BaseHTTPRequestHandler):
                 return {"expires_in": 0}
             raise ValueError("请选择生成或撤销邀请")
         if path == "/api/models":
-            return garden.models.save(obj)
+            return garden.models.save(obj, owner_session=session_digest(self.owner_token()))
         if path == "/api/image-settings":
             return garden.illustrations.configure(obj)
         if path == "/api/model-catalog":
             return {"models": garden.models.catalog(obj)}
         if path == "/api/check":
             return garden.models.check(obj.get("profile", "mock"), draft=obj.get("draft"),
-                                       consent=obj.get("consent") is True)
+                                       consent=obj.get("consent") is True, owner_session=session_digest(self.owner_token()))
         if path == "/api/draft":
             return garden.save_draft(obj.get("kind"), obj.get("text"), obj.get("public_profile"))
         if path.removeprefix("/api/") in CATALOG_WRITES:
