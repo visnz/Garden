@@ -317,8 +317,10 @@ function renderWorlds() {
   }));
   const picker = $("share-world");
   const chosen = picker.value || state.shared;
-  picker.replaceChildren(...state.worlds.map(world => new Option(
-    `${world.name} #${saveTag(world.world)}${state.publicWorlds.includes(world.world) ? "（已公开）" : ""}`, world.world)));
+  picker.replaceChildren(...state.worlds.map(world => {
+    const label = `${world.name} #${saveTag(world.world)}`;
+    return new Option(state.publicWorlds.includes(world.world) ? label + "（已公开）" : label, world.world);
+  }));
   if (state.worlds.some(world => world.world === chosen)) picker.value = chosen;
 }
 
