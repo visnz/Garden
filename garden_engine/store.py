@@ -17,6 +17,12 @@ class NotFound(ValueError):
     pass
 
 
+class ProposalError(ValueError):
+    def __init__(self, command, problem):
+        super().__init__(str(problem))
+        self.command = command
+
+
 def validate_scope(owner, world):
     if any(type(value) is not str or len(value) > 80 or not ID.fullmatch(value) for value in (owner, world)):
         raise ValueError("账户和存档需要稳定 ID")
@@ -134,8 +140,14 @@ class WorldStore:
                    for command, event in entries):
                 return []
             raise ValueError("命令 ID 与既有批次冲突")
-        records = [replay.append(command, expected + offset, event)
-                   for offset, (command, event) in enumerate(entries)]
+        records = []
+        for offset, (command, event) in enumerate(entries):
+            try:
+                records.append(replay.append(command, expected + offset, event))
+            except ValueError as error:
+                if type(event) is dict and event.get("op") == "propose" and expected + offset == replay.state["version"]:
+                    raise ProposalError(command, error) from error
+                raise
         for record in records:
             self.insert(db, owner, world, record)
         return records

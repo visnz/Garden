@@ -16,6 +16,8 @@ ITEM_ACTIONS = {"take", "use", "give"}
 WORLD_ACTIONS = {"idle", "observe", "local_event", "thread", "discover", "inform", "suggest_npc",
                  "new_location"} | ITEM_ACTIONS
 PROPOSAL = {"kind", "target", "detail", "refs", "visibility", "text"}
+PROPOSAL_EVENT_FIELDS = {"op", "actor", "proposal"}
+CHARACTER_RESPONSE_EXTRAS = {"inner_voice", "invite"}
 PLAYER_RP_LIMIT = 1000
 TASK_ROUTES = {"character", "world", "summary"}
 ROUTINE_PHASES = {
@@ -75,9 +77,30 @@ def unseen_in_text(text, words):
     return any(needle in normalized for word in words if len(needle := stable_name(word)) >= 2)
 
 
-def operation(obj, expected):
-    if type(obj) is not dict or set(obj) != expected:
-        raise ValueError("事件字段不符合契约")
+def operation(obj, expected, *, label="事件"):
+    if type(obj) is not dict:
+        raise ValueError(f"{label}应为 JSON 对象")
+    missing = expected - obj.keys()
+    extra = obj.keys() - expected
+    if missing or extra:
+        problems = []
+        if missing:
+            problems.append("缺少 " + "、".join(sorted(missing)))
+        if extra:
+            # Keys supplied by a model may themselves contain private text.
+            known = extra & (PROPOSAL_EVENT_FIELDS | PROPOSAL | CHARACTER_RESPONSE_EXTRAS | {"quantity", "recipient"})
+            if known:
+                problems.append("多出 " + "、".join(sorted(known)))
+            if extra - known:
+                problems.append(f"多出 {len(extra - known)} 个未定义字段")
+        raise ValueError(f"{label}字段不符合契约：" + "，".join(problems))
+
+
+def proposal_event(actor, proposal):
+    fields = proposal.keys() - CHARACTER_RESPONSE_EXTRAS if actor != "world" else proposal.keys()
+    event = {"op": "propose", "actor": actor, "proposal": {field: proposal[field] for field in fields}}
+    operation(event, PROPOSAL_EVENT_FIELDS)
+    return event
 
 
 @dataclass
@@ -198,7 +221,7 @@ class Replay:
         op = event.get("op") if type(event) is dict else None
         id_ = "evt-" + checksum([self.lineage, command])[:24]
         if op == "propose":
-            operation(event, {"op", "actor", "proposal"})
+            operation(event, PROPOSAL_EVENT_FIELDS)
             self.commit_proposal(event["actor"], event["proposal"], id_)
             self.record_knowledge(event["actor"], event["proposal"], id_)
         else:
@@ -376,7 +399,7 @@ class Replay:
     def commit_proposal(self, actor, proposal, id_):
         action = proposal.get("kind") if type(proposal) is dict else None
         extra = {"quantity", "recipient"} if action == "give" else {"quantity"} if action in ("take", "use") else set()
-        operation(proposal, PROPOSAL | extra)
+        operation(proposal, PROPOSAL | extra, label="提议")
         if type(actor) is not str or (actor != "world" and actor not in self.locked["actors"]):
             raise ValueError("提议主体未获授权")
         if self.state["lifecycle"] != "active":
@@ -384,17 +407,23 @@ class Replay:
         kind, target, detail, refs, scope, text = (proposal[k] for k in
             ("kind", "target", "detail", "refs", "visibility", "text"))
         allowed_kinds = WORLD_ACTIONS | {"introduce_npc"} if actor == "world" else CHARACTER_ACTIONS
-        if (type(kind) is not str or kind not in allowed_kinds
-                or target is not None and type(target) is not str
-                or type(detail) is not str or type(text) is not str or not detail.strip() or not text.strip()
-                or len(detail) > 180 or len(text) > 500 or type(refs) is not list or len(refs) > 8
-                or any(type(ref) is not str for ref in refs) or len(refs) != len(set(refs))
-                or scope not in ("public", "world" if actor == "world" else "actor")):
-            raise ValueError("提议值超出职责、形状或长度限制")
+        if type(kind) is not str or kind not in allowed_kinds:
+            raise ValueError("kind 应为当前 Agent 职责内的动作类型")
+        if target is not None and type(target) is not str:
+            raise ValueError("target 应为词条 ID 或 null")
+        for field, value, limit in (("detail", detail, 180), ("text", text, 500)):
+            if type(value) is not str or not value.strip() or len(value) > limit:
+                raise ValueError(f"{field} 需要非空文字，最多 {limit} 字")
+        if (type(refs) is not list or len(refs) > 8 or any(type(ref) is not str for ref in refs)
+                or len(refs) != len(set(refs))):
+            raise ValueError("refs 应为事件 ID 列表，最多 8 条且不能重复")
+        private = "world" if actor == "world" else "actor"
+        if scope not in ("public", private):
+            raise ValueError(f"visibility 应为 public 或 {private}")
         public = scope == "public"
         allowed = {rec["id"] for rec in self.events if event_visible(rec, actor, public)}
         if set(refs) - allowed:
-            raise ValueError("提议引用了未获知或未公开的事件")
+            raise ValueError("refs 引用了该 Agent 未获知或不可公开的事件")
         viewer = "player" if public else actor
         entities = self.state["entities"]
         if self.hidden_proposal_text(detail + text, viewer):
@@ -402,10 +431,10 @@ class Replay:
         entity = entities.get(target)
         if kind in {"idle", "discover"}:
             if target is not None:
-                raise ValueError("本操作需要空目标")
+                raise ValueError("此动作的 target 必须为 null")
         elif not (kind in {"suggest_npc", "introduce_npc"} and target is None) and (
                 not entity or not visible(entity["visibility"], "world", "player" if public else actor)):
-            raise ValueError("目标实体不在可见范围")
+            raise ValueError("target 需要指向本场景可见的已有词条")
         if kind == "inform" and (not public or target not in self.event_knowledge or len(refs) != 1):
             raise ValueError("转述需公开送达指定角色，并引用一条已公开的原事件")
         evidence = {"detail": detail, "source": id_, "visibility": scope, "actor": actor}
@@ -442,7 +471,7 @@ class Replay:
             self.move_subject(actor, target)
         elif kind in {"interest", "relationship", "activity"}:
             if kind == "relationship" and (entity["kind"] not in {"npc", "character", "player"} or target == actor):
-                raise ValueError("关系只能描述主体对其他人物的态度")
+                raise ValueError("relationship 的 target 只能是其他人物的 ID（玩家、角色或 NPC）")
             self.state[{"interest": "interests", "relationship": "relationships", "activity": "activities"}[kind]][
                 f"{actor}:{target}:{scope}"] = {**evidence, "target": target}
         elif kind in {"local_event", "thread"}:

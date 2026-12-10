@@ -324,3 +324,46 @@ class CatalogTests(TestCase):
         card["ccv3"] = {"name": "青苔", "extensions": {"garden": {"notes": note}}}
         reimported = self.catalog.import_module(bundle)
         self.assertNotIn(note, json.dumps(self.catalog.export_module(reimported["id"]), ensure_ascii=False))
+
+    def test_soundsea_v3_round_trip_keeps_private_data_out_of_play_and_module_exports(self):
+        document = json.loads((self.root / "templates" / "character_card_v3.json").read_text(encoding="utf-8"))
+        self.assertEqual(document["data"]["name"], "鎧塚霙")
+        extensions = document["data"]["extensions"]
+        private = {"nsfw": {"entries": ["  source-only-example  ", "", None]}, "custom": []}
+        extensions["soundsea"]["private"] = private
+        card = self.catalog.import_character(document)
+        self.assertTrue(card["private_exchange"])
+        self.assertEqual(card["intimacy_response"], extensions["garden"]["intimacy_response"])
+        self.assertNotIn("source-only-example", json.dumps(self.catalog.library()))
+        reaction = "雨天會先問對方要不要共撐一把傘。"
+        self.catalog.save_character({"id": card["id"], "intimacy_response": reaction})
+        exported = self.catalog.export_character(card["id"])
+        self.assertEqual(exported["data"]["extensions"]["soundsea"], extensions["soundsea"])
+        self.assertEqual(exported["data"]["extensions"]["garden"]["intimacy_response"], reaction)
+        imported_again = self.catalog.import_character(exported)
+        self.assertEqual(imported_again["intimacy_response"], reaction)
+
+        module = self.catalog.copy_module("greenhouse_trial")
+        self.catalog.save_module({"id": module["id"],
+                                  "cast": [{"card_id": card["id"], "actor_id": "mizore", "location_id": "glasshouse"}]})
+        self.garden.create("soundsea", module["id"])
+        replay = self.garden.store.load(OWNER, "soundsea")
+        self.assertNotIn("source-only-example", json.dumps(replay.locked))
+        messages = build_context(replay, "open_character", actor="mizore")
+        self.assertEqual(json.loads(messages[1]["content"])["actor"]["intimacy_response"], reaction)
+        bundle = self.catalog.export_module(module["id"])
+        bundled_card = bundle["cards"][card["id"]]
+        self.assertNotIn("soundsea", bundled_card["ccv3"]["extensions"])
+        self.assertEqual(bundled_card["ccv3"]["first_mes"], document["data"]["first_mes"])
+        self.assertEqual(bundle["cards"][card["id"]]["template"]["intimacy_response"], reaction)
+        self.assertNotIn("source-only-example", json.dumps(bundle))
+
+        for value in (None, "", [], {}):
+            extensions["soundsea"]["private"] = value
+            new_card = self.catalog.import_character(document)
+            data = self.catalog.export_character(new_card["id"])["data"]
+            self.assertEqual(data["extensions"]["soundsea"]["private"], value)
+        del extensions["soundsea"]["private"]
+        new_card = self.catalog.import_character(document)
+        data = self.catalog.export_character(new_card["id"])["data"]
+        self.assertNotIn("private", data["extensions"]["soundsea"])

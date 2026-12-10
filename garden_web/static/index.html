@@ -341,7 +341,7 @@
                 <div id="action-inspiration" class="action-inspiration-panel" hidden>
                   <p id="action-inspiration-target" class="muted" hidden></p>
                   <button id="action-inspiration-generate" class="secondary" type="button">生成灵感</button>
-                  <p id="action-inspiration-text" role="status"></p>
+                  <div id="action-inspiration-text" role="status"></div>
                   <p id="action-inspiration-note" class="muted" hidden></p>
                 </div>
               </div>
@@ -398,6 +398,10 @@
                   <label>种族<input name="species" maxlength="80"></label>
                   <label class="wide">身份<input name="identity" maxlength="240"></label>
                   <label id="card-player-relationship-field" class="wide" hidden>与玩家的初始关系<textarea name="player_relationship" rows="2" maxlength="400"></textarea></label>
+                  <div id="card-intimacy-response-field" class="field wide" hidden>
+                    <div class="info-label"><label for="card-intimacy-response">亲密行为反应</label><button class="info-button" type="button" aria-label="亲密行为反应说明" data-info="写角色对牵手、拥抱或亲吻的反应、偏好和界限。可按关系阶段、当前心情和是否独处分开写。">i</button></div>
+                    <textarea id="card-intimacy-response" name="intimacy_response" rows="3" maxlength="2400"></textarea>
+                  </div>
                   <label id="card-player-address-field" hidden>角色称呼玩家<input name="player_address" maxlength="60"></label>
                   <label id="card-player-calls-field" hidden>玩家称呼角色<input name="player_calls_character" maxlength="60"></label>
                   <label class="wide">外貌<textarea name="appearance" rows="2" maxlength="16000"></textarea></label>
@@ -616,6 +620,10 @@
                   <div class="info-label"><label for="model-input-limit">Garden 输入上限（KB）</label><button class="info-button" type="button" aria-label="Garden 输入上限说明" data-info="限制 Garden 发给模型的输入大小，包括规则、人设、历史和本轮原文。1 KB = 1024 字节。留空按档位默认值；上限提高后允许更长的请求，供应商仍有自己的 Token 限额。">i</button></div>
                   <input id="model-input-limit" type="number" min="1" step="1" placeholder="默认 31.25">
                 </div>
+                <div class="field">
+                  <div class="info-label"><label for="model-output-limit">剧情输出上限（Token）</label><button class="info-button" type="button" aria-label="剧情输出上限说明" data-info="限制角色、世界和后台剧情每次可返回的 Token 数，留空默认 1024。提高可减少长回复被截断，并可能增加输出用量。实际正文长短另由存档文风控制。">i</button></div>
+                  <input id="model-output-limit" type="number" min="1" max="8192" step="1" placeholder="默认 1024">
+                </div>
                 <div class="wide row model-catalog-row"><button id="load-model-catalog" type="button" class="secondary">获取模型列表</button><label id="model-catalog-field" hidden>网关模型<select id="model-catalog"></select></label></div>
               </div>
               <label class="check"><input id="json-mode" type="checkbox" checked>支持 JSON 模式</label>
@@ -623,7 +631,12 @@
               <div class="row"><button id="save-model" class="primary" disabled>保存接入</button><button id="check-draft" class="secondary">测试当前填写</button><span id="key-state" class="muted" aria-live="polite"></span></div>
               <p id="model-test-state" class="muted" role="status">测试通过后可保存档位。</p>
             </form>
-            <div class="row check-call"><label>已保存档位<select id="check-profile"></select></label><button id="check-model" class="secondary">测试所选档位</button></div>
+            <div class="row check-call">
+              <label>已保存档位<select id="check-profile"></select></label>
+              <button id="check-model" class="secondary" type="button">测试所选档位</button>
+              <button id="set-default-model" class="quiet" type="button" disabled>设为新档默认</button>
+            </div>
+            <p id="default-model-profile" class="muted" aria-live="polite"></p>
           </div>
           <div id="model-image" hidden>
             <form id="image-settings-form">

@@ -14,10 +14,11 @@ import yaml
 from garden_engine.admin import AdminService
 from garden_engine.context import build_context, event_view, player_notes, public_entities, role_view
 from garden_engine.definitions import aware_time, checksum, definition, stable_name
-from garden_engine.prompts import build_messages
+from garden_engine.prompts import BOOK, build_messages
 from garden_engine.references import resolve_references
-from garden_engine.store import NotFound, WorldStore
-from garden_engine.world import ITEM_ACTIONS, PROPOSAL, event_visible, forbidden_words, replay_records, unseen_in_text
+from garden_engine.store import NotFound, ProposalError, WorldStore
+from garden_engine.world import (ITEM_ACTIONS, PROPOSAL, event_visible, forbidden_words, proposal_event, replay_records,
+                                 unseen_in_text)
 from garden_eval.api import encode
 from garden_eval.cases import clean_object
 from garden_eval.templates import fields, load_template, parse_template, validate_card, validate_mod, validate_public_profile
@@ -70,7 +71,7 @@ SIGN_REPAIRED = "玛丽换好了招牌的挂绳"
 SIGN_REHUNG = "玛丽把招牌挂回面包房，照常开门"
 SCENE_IDLE = timedelta(minutes=10)
 ROUTINE_LABELS = {"sleep": "睡觉中", "meal": "用餐中", "rest": "歇息中"}
-AUTO_INSPIRE_QUESTION = "（主动灵感）接下来可以尝试什么？"
+AUTO_INSPIRE_QUESTION = "（主动灵感）接下来可以怎么写？"
 DIGEST_INTERVAL = 20
 MAP_RECENT_WINDOW = 80
 MOVE_CUE = re.compile(r"移动|前往|走进|走到|来到|过去|去|回|赶|逛|溜")
@@ -99,16 +100,25 @@ def model_format_error(raw):
     missing = [field for field in VERDICT if field not in item]
     if missing:
         return "缺少字段 " + "、".join(missing)
-    if item.keys() != VERDICT.keys():
-        return "JSON 包含约定之外的字段"
-    return "字段重复，或字段类型不符合约定"
+    extra = item.keys() - VERDICT.keys()
+    if extra:
+        return f"JSON 多出 {len(extra)} 个未定义字段"
+    for field, expected in (("decision", "字符串"), ("reason", "字符串"), ("initiative", "对象或 null")):
+        types = VERDICT[field]
+        if type(item[field]) not in (types if isinstance(types, tuple) else (types,)):
+            return f"{field} 应为{expected}"
+    return "JSON 含重复字段"
 
 
 def recovery_hint(error):
+    if error.startswith("事件字段不符合契约"):
+        detail = error.removeprefix("事件字段不符合契约").strip("：: ")
+        return ("点「重试」取回原文。可以按上面的字段提示排查，或直接重发。" if detail
+                else "点「重试」取回原文。这条旧记录只保存了错误类别，可以直接重发。")
     if "本轮上下文超过" in error:
         return "点「重试」取回原文。若再次超限，可分成几轮发送，或在「全局管理 → 模型接入」调大该档位的输入上限。"
     if "模型回复达到输出上限" in error:
-        return "这次回复被截断了。点「重试」可带回原文。"
+        return "模型的回复写到一半被截断。点「重试」取回原文，也可在「全局管理 → 模型接入」调高对应档位的剧情输出上限。"
     if "等待供应商回复超时" in error:
         return "这次等供应商回复超时。点「重试」可带回原文。"
     if " · HTTP 401 · " in error or " · HTTP 403 · " in error:
@@ -117,8 +127,10 @@ def recovery_hint(error):
         return "供应商暂时限制调用。稍等后可点「重试」，也可以切换存档档位。"
     if "格式" in error or "JSON" in error or "提议缺少字段" in error or "提议对象" in error:
         return "点「重试」可带回原文。若同一档位反复返回这种格式，可以在存档设置换一个档位。"
-    if "提议引用了" in error or "说明含未公开信息" in error:
+    if "提议引用了" in error or "refs 引用了" in error or "说明含未公开信息" in error:
         return "模型用了当前场景不能引用的信息。点「重试」后可直接重发原文。"
+    if "提议校验失败" in error:
+        return "点「重试」取回原文后可直接重发。若同一档位反复出现，可在存档设置切换对应模型。"
     return None
 
 
@@ -605,6 +617,10 @@ class Garden:
         pending = replay_records(locked, [], lineage)
         pending.append("creation-anchor", 0, {"op": "wall_anchor",
                        "at": max(utc(), aware_time(locked["start"])).isoformat()})
+        default_profile = self.models.default_profile()
+        if default_profile != "mock":
+            pending.append("creation-routes", pending.state["version"], {"op": "routes",
+                           "routes": dict.fromkeys(("character", "world", "summary"), default_profile)})
         opening = locked["mod"]["opening"]
         if (mode == GREENHOUSE or authored) and opening.get("location_id") and 0 < len(opening["text"].strip()) <= 500:
             pending.append("prologue", pending.state["version"], {"op": "propose", "actor": "world",
@@ -661,7 +677,7 @@ class Garden:
                 "npc_suggestions": [{"id": id_, "name": review["name"], "description": review["description"]}
                                     for id_, review in replay.state["npc_suggestions"].items() if not review["dismissed"]],
                 "call_marks": self.story_call_marks(world, replay, events),
-                "background": self.models.background(world, replay.lineage),
+                "background": self.models.background(world, replay.lineage, default=self.initial_profile(replay)),
                 "routes": {role: self.models.choose(replay, role) for role in ("character", "world", "summary")}}
 
     def guest_view(self, world):
@@ -987,12 +1003,14 @@ class Garden:
             raise ValueError("插画可用于已知物品或地点")
         return self.illustrations.path(world, entry)
 
-    def ooc(self, world, text, *, consent=False, reply_to=None):
+    def ooc(self, world, text, *, consent=False, reply_to=None, prose=False):
         if type(text) is not str or not text.strip() or len(text) > 500:
             raise ValueError("旁白问题需要 1–500 字")
-        if reply_to is None and AMBIENT_ASK.search(stable_name(text)):
+        if not prose and reply_to is None and AMBIENT_ASK.search(stable_name(text)):
             return self.ambient(world, text, consent=consent)
         replay = self.store.load(OWNER, world)
+        if prose:
+            return self.prose_inspiration(world, replay, text, consent, reply_to=reply_to)
         if reply_to is not None:
             result = self.reply_inspiration(world, replay, reply_to, text, consent)
         else:
@@ -1049,7 +1067,7 @@ class Garden:
             response = self.models.call(route_world, build_context(
                 pending, "open_world", character_proposal=public_proposal(proposal) if proposal else None,
                 turn=world_turn, input_bytes=self.models.context_budget(route_world)), base + ":world",
-                consent=consent, accept_complete_json_at_limit=True)
+                consent=consent, output=None, accept_complete_json_at_limit=True)
             raw, weather = pop_weather(model_json(response))
             verdict = clean_object(raw, VERDICT)
             if not verdict:
@@ -1178,6 +1196,68 @@ class Garden:
         undisclosed = {name for id_, entity in replay.state["entities"].items() if id_ not in entities
                        for name in self.entity_names(entity)} - known_names
         return (*forbidden_words(replay.locked, replay.events, "player"), *undisclosed)
+
+    def prose_inspiration(self, world, replay, text, consent, *, reply_to=None):
+        entities = self.known_entities(replay)
+        withheld = self.narrator_withheld(replay, entities)
+        history = role_view(replay, "player", public_only=True, limit=max(1, len(replay.events)))
+        target = None
+        if reply_to is not None:
+            target = next((row for row in history if row["id"] == reply_to
+                           and row["actor"] in replay.locked["actors"]), None)
+            if target is None or unseen_in_text(target["text"], withheld):
+                raise ValueError("找不到可接话的公开角色回复")
+        if unseen_in_text(text, withheld):
+            raise ValueError("行动灵感只能使用已公开的场景信息")
+        player = replay.locked["player"]["name"]
+        site = replay.state["position"]["player"]
+        present = [row["name"] for id_, row in entities.items() if site is not None
+                   and replay.state["position"].get(id_) == site and row["kind"] in ("npc", "character")][:8]
+        rows = self.display_records(replay, history[-6:])
+        target_row = self.display_records(replay, [target])[0] if target else None
+        speaker = target_row["speaker"] if target_row else next(iter(present), "")
+        if speaker and speaker in present:
+            quote = re.findall(r'[「“]([^」”]+)[」”]', target_row["text"]) if target_row else []
+            cue = quote[-1].strip().rstrip("。！？")[:30] if quote else ""
+            speech = f"「你刚才说『{cue}』……」" if cue else "「刚才那件事，你还想接着说吗？」"
+            first = f"{player}朝{speaker}那边偏了偏头。{speech}"
+        else:
+            first = f"{player}停住脚步，抬眼打量四周，把刚要说的话又咽了回去。"
+        second = f"{player}放慢呼吸，给那一刻留了片刻空白。"
+        if "换一批" in text:
+            first = f"{player}垂下目光，停了一会儿才轻声问：「就从刚才那儿说起，好吗？」"
+            second = f"{player}把手垂到身侧，回头望了一眼来时的方向。"
+        fallback = {"reply": first + "\n\n" + second, "sources": [], "note": "离线续写草稿"}
+        profile = self.models.choose(replay, "world")
+        if profile == "mock" or not consent:
+            return fallback
+        style = replay.locked["style"] or {}
+        story_style = {"traits": style.get("style_traits"), "avoid": style.get("avoid"),
+                       "preferences": replay.state["narration"], "tone": replay.locked["mod"].get("narrative", {}).get("tendencies")}
+        recent = [{"speaker": row["speaker"], "text": row["text"][:450]} for row in rows
+                  if not unseen_in_text(row["text"], withheld)]
+        current = {"玩家角色": player, "所在地点": entities.get(site, {}).get("name"), "在场人物": present,
+                   "接话目标": {"speaker": target_row["speaker"], "text": target_row["text"]} if target_row else None,
+                   "近期正文": recent, "文风": story_style, "本次要求": text}
+        messages = [
+            {"role": "system", "content": "为玩家写两种可直接粘贴发送的下一段 RP 正文。各写一小段，空行分隔，共不超过 240 字。"
+             "用玩家角色的第三人称视角，按近期正文的节奏和文风写动作、感官或对白。有接话目标时承接其具体措辞或动作。"
+             "两段是互相独立的选项，各自从同一个现场开始。只写玩家角色能感知和能做的事，止于玩家动作或台词，"
+             "给其他角色和世界留出回应空间。只输出小说正文，省去标题、编号、Markdown 和给玩家的操作建议。\n"
+             + BOOK["style_default"] + "\n" + BOOK["style_atmosphere"]},
+            {"role": "user", "content": encode(current)},
+        ]
+        job = "ooc-" + uuid4().hex
+        try:
+            reply = self.models.call(profile, messages, f"{world}:{job}:world", consent=True,
+                                     output=420, structured=False).strip()
+        except ValueError as error:
+            return {**fallback, "note": f"已用离线续写草稿。{error}", "call_id": job}
+        paragraphs = [part.strip() for part in re.split(r"\n\s*\n", reply) if part.strip()]
+        if (not 1 <= len(paragraphs) <= 2 or len(reply) > 300 or unseen_in_text(reply, withheld)
+                or any(re.match(r"^(?:[-*#]|[一二12][、.．)）]|可以|建议|你可以)", part) for part in paragraphs)):
+            return {**fallback, "note": "续写未通过格式或公开范围校验，已用离线续写草稿。", "call_id": job}
+        return {"reply": "\n\n".join(paragraphs), "sources": [target_row] if target_row else [], "call_id": job}
 
     def reply_inspiration(self, world, replay, reply_to, text, consent):
         history = role_view(replay, "player", public_only=True, limit=max(1, len(replay.events)))
@@ -1395,8 +1475,12 @@ class Garden:
             if support:
                 follow_up = {**turn, "secondary_response": True, "brief_reply": True}
                 preview = replay_records(pending.locked, pending.events, pending.lineage)
-                preview.append(key + "-preview", preview.state["version"],
-                               {"op": "propose", "actor": actor, "proposal": proposal})
+                try:
+                    preview.append(key + "-preview", preview.state["version"], proposal_event(actor, proposal))
+                except ValueError as error:
+                    self.diagnostics.write("turn", "character_validation", "error", world=world, job=job,
+                                           profile=route_character, validation="character_preview")
+                    raise ValueError(f"角色档位 {route_character} 提议校验失败：{error}。本轮未入档，尚未调用世界模型。") from error
                 if proposal["visibility"] == "public":
                     follow_up["scene_preview"] = {"speaker": cards[actor]["name"], "text": proposal["text"]}
                 try:
@@ -1404,7 +1488,7 @@ class Garden:
                                                           follow_up, consent)
                     if support_proposal:
                         preview.append(key + "-preview-support", preview.state["version"],
-                                       {"op": "propose", "actor": support, "proposal": support_proposal})
+                                       proposal_event(support, support_proposal))
                 except ValueError:
                     self.diagnostics.write("turn", "support", "skipped", world=world, job=job, validation="proposal")
                     support_proposal = None
@@ -1420,7 +1504,7 @@ class Garden:
                 pending, "open_world", character_proposal=public_proposal(proposal) if proposal else None,
                 scene_input=scene_input, turn=world_turn,
                 input_bytes=self.models.context_budget(route_world)), base + ":world",
-                consent=consent, automated=kind == "auto", accept_complete_json_at_limit=True)
+                consent=consent, automated=kind == "auto", output=None, accept_complete_json_at_limit=True)
             raw, weather = pop_weather(model_json(response))
             verdict = clean_object(raw, VERDICT)
             if queued:
@@ -1563,7 +1647,10 @@ class Garden:
             replay = self.store.load(OWNER, world)
             if not replay.state["narration"].get("auto_inspire", False):
                 return
-            result = self._ooc_answer(world, replay, AUTO_INSPIRE_QUESTION, consent)
+            reply_to = next((row["id"] for row in reversed(replay.events)
+                             if row["event"].get("actor") in replay.locked["actors"]
+                             and event_visible(row, "player", public_only=True)), None)
+            result = self.prose_inspiration(world, replay, AUTO_INSPIRE_QUESTION, consent, reply_to=reply_to)
             self.record_narrator(world, AUTO_INSPIRE_QUESTION, result["reply"])
         except (ValueError, OSError) as error:
             self.diagnostics.write("turn", "auto_inspire", "skipped", world=world,
@@ -1586,7 +1673,10 @@ class Garden:
     def commit_turn(self, world, job, version, entries, *, queued=None, current=None):
         expanded = []
         for command, event in entries:
-            voice = event["proposal"].pop("inner_voice", None) if event["op"] == "propose" else None
+            voice = None
+            if event["op"] == "propose" and event["actor"] != "world":
+                voice = event["proposal"].get("inner_voice")
+                event = proposal_event(event["actor"], event["proposal"])
             expanded.append((command, event))
             if type(voice) is str and voice.strip():
                 expanded.append((command + "-voice", {"op": "inner_voice", "actor": event["actor"],
@@ -1608,13 +1698,19 @@ class Garden:
             expanded = [*expanded[:-1], (command, {**last, "proposal": {**last["proposal"], "kind": "suggest_npc"}})]
         try:
             return apply(expanded)
-        except ValueError:
-            if kind not in ("suggest_npc", "introduce_npc"):
-                raise
-            records = apply(expanded[:-1])
-            self.diagnostics.write("turn", "world_validation", "skipped", world=world, job=job,
-                                   validation="npc_suggestion")
-            return records
+        except ProposalError as error:
+            if kind in ("suggest_npc", "introduce_npc") and error.command == command:
+                try:
+                    records = apply(expanded[:-1])
+                except ProposalError as earlier:
+                    error = earlier
+                else:
+                    self.diagnostics.write("turn", "world_validation", "skipped", world=world, job=job,
+                                           validation="npc_suggestion")
+                    return records
+            role = error.command.rsplit("-", 1)[-1]
+            label = {"character": "角色", "support": "同场角色", "world": "世界"}.get(role, "场景")
+            raise ValueError(f"{label}提议校验失败：{error}。本轮未入档。") from error
 
     def decide_npc(self, world, candidate, approved):
         if type(candidate) is not str or not JOB_ID.fullmatch(candidate) or type(approved) is not bool:
@@ -1655,7 +1751,7 @@ class Garden:
         response = self.models.call(profile, build_context(
             pending, "open_character", actor=actor, scene_input=scene_input if location == turn["scene_site"] else None,
             turn=turn, input_bytes=self.models.context_budget(profile)), base + ":" + role, consent=consent,
-            accept_complete_json_at_limit=True)
+            output=None, accept_complete_json_at_limit=True)
         try:
             proposal = self.parse_proposal(response, can_invite=bool(turn.get("possible_responders")),
                                            can_pass=turn.get("secondary_response", False))
@@ -1707,10 +1803,14 @@ class Garden:
             replay = self.store.load(OWNER, world)
             if replay.state["lifecycle"] == "archived":
                 raise ValueError("已归档存档的后台设置不可修改")
-            updated = self.models.set_background(world, replay.lineage, settings)
+            updated = self.models.set_background(world, replay.lineage, settings, default=self.initial_profile(replay))
             self.diagnostics.write("service", "background_settings", "ok", world=world, enabled=updated["enabled"],
                                    daily_limit=updated["daily_limit"])
             return self.status(world)
+
+    def initial_profile(self, replay):
+        initial = replay.commands.get("creation-routes")
+        return initial["event"]["routes"]["character"] if initial else "mock"
 
     def require_modes(self, routes, kind, consent):
         if kind == "auto" or not consent:
@@ -1894,7 +1994,7 @@ class Garden:
                                  input_bytes=self.models.context_budget(profile))
         try:
             answer = self.models.call(profile, messages, f"{world}:{job}:{role}", automated=True,
-                                      background=(world, replay.lineage, role), accept_complete_json_at_limit=True)
+                                      background=(world, replay.lineage, role), output=None, accept_complete_json_at_limit=True)
         except ValueError:
             self.diagnostics.write("turn", "background_call", "error", world=world, job=job, profile=profile, role=role)
             raise

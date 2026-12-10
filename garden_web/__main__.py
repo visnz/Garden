@@ -38,7 +38,7 @@ CATALOG_WRITES = {"personas", "persona-delete", "character-cards", "character-co
                   "character-import", "character-export", "modules", "module-copy", "module-delete",
                   "module-import", "module-export", "card-asset-upload", "card-asset-delete", "character-draft"}
 LOG_WRITES = {"login", "logout", "reaction", "join", "shutdown", "share", "invitation", "models", "model-catalog",
-              "check", "draft", "display", "create", "ooc", "queue-rp", "discard-rp", "record-failed-rp",
+              "check", "default-model", "draft", "display", "create", "ooc", "queue-rp", "discard-rp", "record-failed-rp",
               "write-note", "remove-note", "move-player", "turn", "lifecycle", "narration", "routes", "background", "restore",
               "image-settings", "illustration", "npc-card", "delete-world", *CATALOG_WRITES}
 LOG_WORLD_WRITES = {"create", "share", "ooc", "queue-rp", "discard-rp", "record-failed-rp", "write-note",
@@ -520,6 +520,8 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("请选择生成或撤销邀请")
         if path == "/api/models":
             return garden.models.save(obj, owner_session=session_digest(self.owner_token()))
+        if path == "/api/default-model":
+            return garden.models.set_default_profile(obj.get("profile"))
         if path == "/api/image-settings":
             return garden.illustrations.configure(obj)
         if path == "/api/model-catalog":
@@ -542,7 +544,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/create":
             return garden.create(world, obj.get("source"), obj.get("persona"), obj.get("adaptation"))
         if path == "/api/ooc":
-            return garden.ooc(world, obj.get("text"), consent=obj.get("consent") is True, reply_to=obj.get("reply_to"))
+            return garden.ooc(world, obj.get("text"), consent=obj.get("consent") is True,
+                              reply_to=obj.get("reply_to"), prose=obj.get("prose") is True)
         if path == "/api/npc-card":
             return garden.decide_npc(world, obj.get("candidate"), obj.get("approved"))
         if path == "/api/queue-rp":

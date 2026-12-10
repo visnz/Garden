@@ -278,6 +278,8 @@ def validate_card(obj, kind, draft):
     if kind == "character":
         fields(obj, {"card_id": str, "core_personality": str, "interests_and_abilities": dict,
                      "values": list, "private_seeds": list}, kind)
+        if "intimacy_response" in obj and (type(obj["intimacy_response"]) is not str or len(obj["intimacy_response"]) > 2400):
+            raise TemplateError("intimacy_response 需要是不超过 2400 字的文字")
         identifier(obj["card_id"], "card_id")
         if "public_profile" in obj:
             validate_public_profile(obj["public_profile"])

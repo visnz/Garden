@@ -85,7 +85,7 @@ def validate_profiles(config, *, require_prices=True):
         required = {"provider", "model_id", "version", "capabilities", "context_limit",
                     "timeout_seconds", "max_output", "price_date", "currency", "price_source", "tariff", "tiers"}
         if (not PROFILE_ID.fullmatch(name) or not isinstance(model, dict) or required - model.keys()
-                or model.keys() - (required | {"options", "output_limit_field", "web_input_kib"})):
+                or model.keys() - (required | {"options", "output_limit_field", "web_input_kib", "web_output_tokens"})):
             raise ValueError("模型 ID 或配置字段不符合契约")
         if any(not isinstance(model.get(k), str) or not model[k] for k in (
                 "provider", "model_id", "version", "price_date", "currency", "price_source", "tariff")):
@@ -104,6 +104,9 @@ def validate_profiles(config, *, require_prices=True):
             raise ValueError(f"{name} 的输出限额大于上下文")
         if "web_input_kib" in model and (type(model["web_input_kib"]) is not int or model["web_input_kib"] < 1):
             raise ValueError(f"{name} 的 Garden 输入上限需为正整数 KB")
+        if "web_output_tokens" in model and (type(model["web_output_tokens"]) is not int
+                or not 1 <= model["web_output_tokens"] <= min(8192, model["context_limit"] - 512)):
+            raise ValueError(f"{name} 的剧情输出上限需在 1–8192 Token 内，且要给输入保留空间")
         if not number(model["timeout_seconds"]) or model["timeout_seconds"] <= 0:
             raise ValueError(f"{name} 的超时设置无效")
         capabilities = model["capabilities"]

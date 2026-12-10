@@ -5,7 +5,7 @@ from copy import deepcopy
 
 from garden_eval.api import encode
 
-from .definitions import life_form, stable_name
+from .definitions import aware_time, life_form, stable_name
 from .prompts import build_messages
 from .world import CHARACTER_ACTIONS, WORLD_ACTIONS, event_visible, visible
 
@@ -133,8 +133,9 @@ def build_context(replay, task, *, actor=None, scene_input=None, character_propo
     mod = locked["mod"]
     actor_data = select(card, ("name", "identity", "species", "background", "core_personality", "values",
                                "temperament", "interests_and_abilities", "speech_style", "routine",
-                               "initiative", "independence", "player_address", "public_profile"))
+                               "initiative", "independence", "player_address", "public_profile", "intimacy_response"))
     if card:
+        actor_data["id"] = viewer
         actor_data["life_form"] = life_form(mod, card)
         actor_data.update(profile_view(card, ("appearance", "nickname", "player_calls_character", "player_relationship")))
         if card.get("custom_fields"):
@@ -185,6 +186,23 @@ def build_context(replay, task, *, actor=None, scene_input=None, character_propo
     player_site = state["position"]["player"]
     viewer_site = state["position"].get(viewer)
     scene_site = (turn or {}).get("scene_site", player_site) if viewer == "world" else viewer_site
+    on_scene = {id_ for id_ in locked["actors"] if scene_site is not None
+                and state["position"].get(id_) == scene_site}
+    tracked = on_scene if viewer == "world" else {viewer}
+    continuity = {}
+    now = aware_time(state["clock"])
+    for record in reversed(replay.events):
+        if not tracked:
+            break
+        actor_id = record["event"].get("actor")
+        if (actor_id in tracked and event_visible(record, viewer, public_only=viewer == "world")):
+            if (now - aware_time(record["clock"])).total_seconds() > 86_400:
+                break
+            entry = event_view(record)
+            continuity[entry["id"]] = with_knowledge({**entry, "text": entry["text"][:240]}, knowledge)
+            tracked.remove(actor_id)
+            if len(continuity) == 2:
+                break
     scene = next((place for place in mod.get("locations", []) if place["id"] == scene_site), None)
     if scene and isinstance(scene.get("description"), str) and scene["description"].strip():
         current["scene_description"] = scene["description"][:500]
@@ -204,8 +222,6 @@ def build_context(replay, task, *, actor=None, scene_input=None, character_propo
         current["company"] = [{"id": id_, **profile_view(cast_card, ("name", "appearance"))}
                               for id_, cast_card in list(company.items())[:4]]
     if time_mode == "realistic":
-        if card:
-            actor_data["id"] = viewer
         considered = locked["actors"] if viewer == "world" else [viewer, *company]
         routines = {id_: routine["phase"] for id_ in considered if (routine := replay.routine_of(id_))}
         if routines:
@@ -257,13 +273,19 @@ def build_context(replay, task, *, actor=None, scene_input=None, character_propo
     recalled = (recall_events(replay, viewer, visible_entities, scene_input[1], recent,
                               references=(turn or {}).get("entity_refs", ()))
                 if scene_input and scene_input[0] == "rp" else [])
-    recalled = [with_knowledge(record, knowledge) for record in recalled]
+    recalled = [with_knowledge(record, knowledge) for record in recalled if record["id"] not in continuity]
     while True:
         if recalled:
             memory["recalled_events"] = recalled
         else:
             memory.pop("recalled_events", None)
-        refs = development_sources | {event["id"] for event in memory["events"] + recalled}
+        active_ids = {event["id"] for event in memory["events"]}
+        carried = [record for id_, record in continuity.items() if id_ not in active_ids]
+        if carried:
+            memory["continuity"] = carried
+        else:
+            memory.pop("continuity", None)
+        refs = development_sources | {event["id"] for event in memory["events"] + recalled + carried}
         current["valid_refs"] = sorted(refs)
         current["public_refs"] = sorted(refs & public_sources)
         messages = build_messages(task, mod=allowed_mod, actor=actor_data, memory=memory, current=current, style=style)

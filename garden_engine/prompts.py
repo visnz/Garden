@@ -26,6 +26,8 @@ def build_messages(task, *, mod=None, actor=None, memory=None, current=None, sty
         system.append("【玩家角色资料】\n" + BOOK["player_profile"])
     if memory and memory.get("recalled_events"):
         system.append("【关联旧事】\n" + BOOK["recall"])
+    if memory and memory.get("continuity"):
+        system.append("【角色状态承接】\n" + BOOK["continuity"])
     if role == "character":
         prose_style = style or BOOK["style_default"]
         if not style and task in {"fixed_character", "open_character"}:
@@ -48,6 +50,7 @@ def documentation():
             lines.extend(["", f"### {name}", "", body])
     lines.extend(["", "## 玩家角色资料", "", BOOK["player_profile"],
                   "", "## 关联旧事（有检索结果时注入）", "", BOOK["recall"],
+                  "", "## 角色状态承接（有保留行动时注入）", "", BOOK["continuity"],
                   "", "## 默认文风包", "", BOOK["style_default"], "", "### 场景氛围", "", BOOK["style_atmosphere"],
                   "", "## 每次调用注入的数据", "",
                   "| 字段 | 内容 |", "|---|---|",

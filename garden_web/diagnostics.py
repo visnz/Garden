@@ -14,7 +14,7 @@ PROSE_START = re.compile(r'"(?:text|detail|reason|reply)"\s*:\s*"')
 NEXT_FIELD = re.compile(r'\s*"[a-z][a-z0-9_]*"\s*:')
 STRING_END = re.compile(r'\s*(?:}|,\s*"[a-z][a-z0-9_]*"\s*:)')
 KNOWN_FIELDS = {"kind", "target", "detail", "refs", "visibility", "text", "decision", "reason",
-                "initiative", "reply", "ok", "invite", "quantity", "recipient", "split_after"}
+                "initiative", "reply", "ok", "invite", "quantity", "recipient", "split_after", "inner_voice", "weather"}
 FINISH_REASONS = {"stop", "length", "content_filter", "tool_calls", "function_call"}
 
 

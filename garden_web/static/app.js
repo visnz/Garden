@@ -260,6 +260,7 @@ function updateClock() {
 
 function updateControls() {
   $("save-model").disabled = state.busy || !modelDraftVerified;
+  updateDefaultModelButton();
   const save = state.save;
   const inactive = !save || save.lifecycle !== "active";
   $("save-settings").disabled = !save || state.busy;
@@ -1286,7 +1287,7 @@ function drawMapConnections(canvas, cards, edges) {
 
 const personaFields = ["name", "nickname", "gender", "identity", "species", "appearance", "personality", "background", "notes"];
 const addressFields = ["player_address", "player_calls_character"];
-const extendedCardFields = [...personaFields, "player_relationship", ...addressFields, "speech_style", "communication"];
+const extendedCardFields = [...personaFields, "player_relationship", "intimacy_response", ...addressFields, "speech_style", "communication"];
 
 function cardLabel(card) {
   return card.nickname && card.nickname !== card.name ? card.name + "（" + card.nickname + "）" : card.name;
@@ -1390,7 +1391,7 @@ function assignSave(save, scroll, reveal = false) {
     state.autoInspirationClock = save.inspiration.clock;
     state.inspiration = {reply: save.inspiration.text};
     const text = $("action-inspiration-text");
-    text.textContent = save.inspiration.text;
+    renderInspirationDrafts(save.inspiration.text);
     text.classList.remove("hint-error");
     $("action-inspiration-note").hidden = true;
     $("action-inspiration-generate").textContent = "换一批";
@@ -1667,7 +1668,30 @@ function toggleInspiration(open) {
 }
 
 function inspirationTarget(save) {
-  return save?.history.findLast(row => row.speaker_id !== "world" && row.speaker_id !== "player");
+  return save?.history.findLast(row => save.character_ids.includes(row.speaker_id));
+}
+
+function renderInspirationDrafts(reply) {
+  const panel = $("action-inspiration-text");
+  panel.replaceChildren(...reply.split(/\n\s*\n/).map(draft => {
+    const card = element("div", "", "inspiration-draft");
+    const insert = element("button", "放入输入框", "quiet");
+    insert.type = "button";
+    insert.addEventListener("click", () => {
+      const input = $("message");
+      const composed = input.value.trim() ? input.value.trimEnd() + "\n\n" + draft : draft;
+      if (composed.length > input.maxLength) {
+        notice("加入这段后会超过输入框字数上限。", true);
+        return;
+      }
+      input.value = composed;
+      input.setSelectionRange(composed.length, composed.length);
+      updateMessageHint();
+      input.focus();
+    });
+    card.append(element("p", draft), insert);
+    return card;
+  }));
 }
 
 $("action-inspiration-toggle").addEventListener("click", () => toggleInspiration($("action-inspiration").hidden));
@@ -1687,17 +1711,16 @@ $("action-inspiration-generate").addEventListener("click", async event => {
   note.hidden = true;
   try {
     const target = inspirationTarget(save);
-    const question = target ? "给出接这句角色发言的两个方向。"
-      : "给点灵感。根据当前地点、在场人物（present）和最近的公开情节，给两个各一句的行动切入点，总共不超过 100 字。也可以观察或暂时不接话。把选什么、怎么说留给玩家，别代写完整 RP 或预告行动结果。";
-    const variation = previous ? "请换一批切入点，避开上一批的内容。上一批：" + previous.reply.slice(0, 200) : "";
-    const result = await api("ooc", {world: save.world, consent: true, text: question + variation, reply_to: target?.id});
+    const question = "按当前正文续写下一段。";
+    const variation = previous ? "请换一批。上一批的续写：" + previous.reply.slice(0, 300) : "";
+    const result = await api("ooc", {world: save.world, consent: true, prose: true, text: question + variation, reply_to: target?.id});
     if (state.inspiration !== request) return;
     const reader = $("story-scroll");
     const following = reader.scrollHeight - reader.scrollTop - reader.clientHeight < 48;
     state.inspiration = {reply: result.reply};
     button.textContent = "换一批";
     button.disabled = state.busy;
-    text.textContent = result.reply;
+    renderInspirationDrafts(result.reply);
     note.textContent = result.note ?? "";
     note.hidden = !result.note;
     if (following && !$("action-inspiration").hidden) reachLatest();
@@ -1705,7 +1728,8 @@ $("action-inspiration-generate").addEventListener("click", async event => {
     if (state.inspiration !== request) return;
     state.inspiration = previous;
     button.disabled = state.busy;
-    text.textContent = previous?.reply ?? error.message;
+    if (previous) renderInspirationDrafts(previous.reply);
+    else text.textContent = error.message;
     text.classList.toggle("hint-error", !previous);
     note.textContent = error.message;
     note.hidden = !previous;
@@ -1847,7 +1871,9 @@ function showProviderProfile() {
   $("json-mode").checked = profile?.json_mode ?? false;
   const inputLimit = $("model-input-limit");
   inputLimit.value = profile?.web_input_kib ?? "";
-  inputLimit.placeholder = "默认 " + ((profile?.default_input_bytes ?? 32_000) / 1024)
+  const outputLimit = $("model-output-limit");
+  outputLimit.value = profile?.web_output_tokens ?? "";
+  inputLimit.placeholder = "默认 " + ((profile?.default_input_bytes ?? 31_488) / 1024)
     .toLocaleString("zh-CN", {maximumFractionDigits: 2});
 }
 
@@ -1900,8 +1926,10 @@ function renderSettings(settings, fillProvider = false, checkProfile = $("check-
   state.settings = settings;
   usage(settings.usage);
   const firstReady = !checkProfile && fillProvider
-    ? settings.models.find(item => settings.providers[item.provider]?.has_key) : null;
+    ? settings.models.find(item => item.id === settings.default_profile)
+      ?? settings.models.find(item => settings.providers[item.provider]?.has_key) : null;
   modelOptions($("check-profile"), checkProfile || firstReady?.id || "mock", true);
+  renderDefaultModel(settings.default_profile);
   if (fillProvider) {
     const selected = settings.models.find(item => item.id === checkProfile) ?? firstReady;
     renderProviders(selected?.provider ?? ($("provider").options.length ? $("provider").value : undefined));
@@ -1909,6 +1937,26 @@ function renderSettings(settings, fillProvider = false, checkProfile = $("check-
   }
   renderRoutes();
 }
+
+function renderDefaultModel(profile) {
+  const model = state.settings?.models.find(item => item.id === profile);
+  $("default-model-profile").textContent = model ? `新存档默认模型 · ${model.model_id}（${model.id}）`
+    : "新存档默认模型 · Mock。测试通过的已保存档位会成为默认模型。";
+  updateDefaultModelButton();
+}
+
+function updateDefaultModelButton() {
+  const selected = $("check-profile").value;
+  $("set-default-model").disabled = state.busy || selected === state.settings?.default_profile
+    || !state.settings?.verified_profiles?.includes(selected);
+}
+
+$("check-profile").addEventListener("change", updateDefaultModelButton);
+click("set-default-model", async () => {
+  const selected = $("check-profile").value;
+  renderSettings(await api("default-model", {profile: selected}), false, selected);
+  notice("新档默认档位已保存。");
+});
 
 let traceStamp = "";
 let serverLogStamp = "";
@@ -2065,6 +2113,7 @@ function renderTrace(save, turns) {
       const details = [formatTime(call.stamp), route, "档位 " + call.profile, call.http_status && "HTTP " + call.http_status,
         backgroundReason[diagnostic.background_route],
         diagnostic.prompt_bytes != null && `上下文 ${diagnostic.prompt_bytes.toLocaleString()} 字节`,
+        diagnostic.output_limit != null && `输出上限 ${diagnostic.output_limit} Token`,
         call.input !== null && call.output !== null && `${call.input} 入 / ${call.output} 出 Token`,
         call.profile !== "mock" && call.cache != null && `输入缓存命中 ${call.cache} Token`,
         call.seconds !== null && `${call.seconds.toFixed(2)} 秒`].filter(Boolean);
@@ -2287,6 +2336,7 @@ function editCard(id) {
   for (const field of personaFields) form.elements.namedItem(field).value = card?.[field] ?? "";
   for (const field of addressFields) form.elements.namedItem(field).value = card?.[field] ?? "";
   form.elements.namedItem("player_relationship").value = card?.player_relationship ?? "";
+  form.elements.namedItem("intimacy_response").value = card?.intimacy_response ?? "";
   for (const field of ["appearance", "personality", "background"]) form.elements.namedItem(field).maxLength = npc ? 16000 : 4000;
   form.elements.namedItem("speech_style").value = card?.template?.speech_style ?? "";
   $("card-communication").value = card?.template?.life_form?.communication?.join("\n") ?? "";
@@ -2299,11 +2349,13 @@ function editCard(id) {
   $("card-communication-field").hidden = !npc;
   $("card-speech-field").hidden = !npc;
   $("card-player-relationship-field").hidden = !npc;
+  $("card-intimacy-response-field").hidden = !npc;
   $("card-player-address-field").hidden = !npc;
   $("card-player-calls-field").hidden = !npc;
   $("card-create").hidden = id !== "";
   $("card-copy").hidden = !card;
   $("card-export").hidden = !npc || !card;
+  $("card-export").textContent = card?.private_exchange ? "导出 V3（含私人资料）" : "导出 V3";
   $("card-delete").hidden = !card || builtin;
   const usedBy = card ? library.modules.filter(module => moduleReferenceIds(module).has(cardReference(card, cardKind))) : [];
   $("card-references").hidden = !usedBy.length;
@@ -2511,6 +2563,7 @@ async function showCardGroup(kind, module = "", id = "") {
 const guideSteps = ["idea", "detail", "preview"];
 const guideLabels = {name: "名字", nickname: "昵称", gender: "性别", identity: "身份", species: "种族",
   appearance: "外貌", personality: "性格", background: "背景", player_relationship: "与玩家的初始关系",
+  intimacy_response: "亲密行为反应",
   player_address: "角色称呼玩家", player_calls_character: "玩家称呼角色", speech_style: "说话方式", communication: "沟通方式"};
 const guideDetails = ["name", "identity", "temperament", "motivation", "relationships", "tone"];
 let guideStep = 0;
@@ -3769,6 +3822,11 @@ submit("composer", async button => {
 async function checkModel(input) {
   const result = await api("check", {...input, consent: true});
   usage(result.usage);
+  if (state.settings) {
+    state.settings.default_profile = result.default_profile;
+    state.settings.verified_profiles = result.verified_profiles;
+  }
+  renderDefaultModel(result.default_profile);
   notice(result.model_id + (input.draft ? " 测试通过。点击保存接入后可用于存档。" : " 连接测试通过。"));
 }
 
@@ -3865,11 +3923,13 @@ submit("illustration-form", async () => {
 
 function modelDraft() {
   const inputLimit = $("model-input-limit");
+  const outputLimit = $("model-output-limit");
   const draft = {
     ...modelConnection(), profile_id: $("profile-id").value.trim(),
     model_id: $("model-id").value.trim(), json_mode: $("json-mode").checked,
     prompt_review: $("prompt-review").checked,
     web_input_kib: inputLimit.value ? inputLimit.valueAsNumber : null,
+    web_output_tokens: outputLimit.value ? outputLimit.valueAsNumber : null,
   };
   const label = $("provider-label").value.trim();
   if (label) draft.provider_label = label;

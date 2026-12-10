@@ -33,6 +33,7 @@ def utc():
 
 PROMPT_TARGET_BYTES = 16_128
 DRAFT_CHECK_SECONDS = 600
+DEFAULT_SCENE_OUTPUT = 1024
 
 
 def default_input_budget(model, output):
@@ -44,6 +45,15 @@ def input_budget(model, output):
     if "web_input_kib" in model:
         return model["web_input_kib"] * 1024
     return default_input_budget(model, output)
+
+
+def scene_output_limit(model):
+    configured = model.get("web_output_tokens", DEFAULT_SCENE_OUTPUT)
+    return min(configured, max(1, model["context_limit"] - 512))
+
+
+def scene_model(model):
+    return {**model, "max_output": scene_output_limit(model)}
 
 
 def model_id_for(provider, endpoint, model_id):
@@ -257,13 +267,64 @@ class Models:
                 providers[id_] = {"endpoint": endpoint, "region": value["region"], "has_key": has_key,
                                   "label": value.get("label"),
                                   "prompt_review": bool(value.get("prompt_review"))}
+            verified = self.verified_profiles()
             return {"providers": providers,
                     "models": [{"id": key, "provider": model["provider"], "model_id": model["model_id"],
                                 "json_mode": "json_object" in model["capabilities"],
                                 "web_input_kib": model.get("web_input_kib"),
-                                "default_input_bytes": default_input_budget(model, 512)}
+                                "web_output_tokens": model.get("web_output_tokens"),
+                                "default_input_bytes": default_input_budget(scene_model(model), scene_output_limit(model))}
                                for key, model in self.config["models"].items()],
+                    "default_profile": self.default_profile(verified=verified), "verified_profiles": verified,
                     "usage": self.usage()}
+
+    def profile_available(self, profile):
+        try:
+            self.connection(self.config, profile)
+        except (ValueError, OSError):
+            return False
+        return True
+
+    def verified_profiles(self):
+        with self.lock, closing(sqlite3.connect(self.db)) as db:
+            verified = [profile for profile in self.settings.get("verified_profiles", [])
+                        if self.profile_available(profile)]
+            rows = db.execute("""SELECT model, provider, model_id, diagnostic FROM usage
+                                 WHERE job GLOB 'check-*' AND model != 'mock' AND outcome = 'ok'
+                                 ORDER BY stamp DESC""")
+            for profile, provider, model_id, raw in rows:
+                model = self.config["models"].get(profile)
+                if profile in verified or not model or (provider, model_id) != (model["provider"], model["model_id"]):
+                    continue
+                diagnostic = json.loads(raw or "{}")
+                if diagnostic.get("check_draft") or (
+                        "json_object" in model["capabilities"] and diagnostic.get("json") != "object"):
+                    continue
+                if self.profile_available(profile):
+                    verified.append(profile)
+            return verified
+
+    def default_profile(self, *, verified=None):
+        with self.lock:
+            profile = self.settings.get("default_profile")
+            if profile is not None and self.profile_available(profile):
+                return profile
+            return next(iter(self.verified_profiles() if verified is None else verified), "mock")
+
+    def set_default_profile(self, profile):
+        with self.lock:
+            if profile not in self.verified_profiles():
+                raise ValueError("请选择已保存且通过连接测试的档位")
+            self.remember_default(profile)
+            return self.public()
+
+    def remember_default(self, profile):
+        verified = self.settings.get("verified_profiles", [])
+        settings = {**self.settings, "default_profile": profile,
+                    "verified_profiles": [profile, *(item for item in verified if item != profile)]}
+        if settings != self.settings:
+            atomic_text(self.file, encode(settings))
+            self.settings = settings
 
     def draft_fingerprint(self, profile, connection):
         return digest(self.draft_check_key, encode((profile, connection)).encode(), "sha256")
@@ -284,6 +345,9 @@ class Models:
             if key:
                 self.vault.put(provider_id, config["providers"][provider_id]["base_url"], key)
             settings = {**self.settings, "profiles": config}
+            if owner_session is not None:
+                settings["default_profile"] = profile
+                settings["verified_profiles"] = [profile, *(item for item in settings.get("verified_profiles", []) if item != profile)]
             atomic_text(self.file, encode(settings))
             self.config, self.settings = config, settings
             if owner_session is not None:
@@ -336,6 +400,11 @@ class Models:
                 model.pop("web_input_kib", None)
             else:
                 model["web_input_kib"] = obj["web_input_kib"]
+        if "web_output_tokens" in obj:
+            if obj["web_output_tokens"] is None:
+                model.pop("web_output_tokens", None)
+            else:
+                model["web_output_tokens"] = obj["web_output_tokens"]
         config["models"][profile_id] = model
         validate_profiles(config, require_prices=False)
         return api_key
@@ -363,11 +432,11 @@ class Models:
         return replay.state["routes"].get(task, "mock")
 
     @staticmethod
-    def read_background(db, world, lineage):
+    def read_background(db, world, lineage, default="mock"):
         row = db.execute("""SELECT enabled,character,world_profile,daily_limit FROM background_routes
                             WHERE world=? AND lineage=?""", (world, lineage)).fetchone()
         if row is None:
-            return {"enabled": False, "character": "mock", "world": "mock", "daily_limit": 6}
+            return {"enabled": False, "character": default, "world": default, "daily_limit": 6}
         return {"enabled": bool(row[0]), "character": row[1], "world": row[2], "daily_limit": row[3]}
 
     @staticmethod
@@ -375,17 +444,17 @@ class Models:
         return db.execute("""SELECT COUNT(*) FROM usage WHERE background_world=? AND stamp>=?""",
                           (world, (now - timedelta(hours=24)).isoformat())).fetchone()[0]
 
-    def background(self, world, lineage):
+    def background(self, world, lineage, *, default="mock"):
         with closing(sqlite3.connect(self.db)) as db:
-            policy = self.read_background(db, world, lineage)
+            policy = self.read_background(db, world, lineage, default)
             return {**policy, "used": self.background_used(db, world, utc())}
 
-    def set_background(self, world, lineage, settings):
+    def set_background(self, world, lineage, settings, *, default="mock"):
         if type(settings) is not dict or not settings or settings.keys() - {"enabled", "character", "world", "daily_limit"}:
             raise ValueError("后台档位设置不完整")
         with self.lock, closing(sqlite3.connect(self.db)) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            updated = {**self.read_background(db, world, lineage), **settings}
+            updated = {**self.read_background(db, world, lineage, default), **settings}
             enabled, character, world_profile, limit = (updated[k] for k in ("enabled", "character", "world", "daily_limit"))
             if type(enabled) is not bool or type(limit) is not int or not 1 <= limit <= 24:
                 raise ValueError("请选择后台开关和 1–24 次的 24 小时调用上限")
@@ -436,11 +505,12 @@ class Models:
                                   FROM usage WHERE job IN ({placeholders})""", tuple(jobs))
             return {row["job"]: {**dict(row), "role": row["job"].rsplit(":", 1)[1]} for row in rows}
 
-    def context_budget(self, profile, output=512):
+    def context_budget(self, profile):
         if profile == "mock":
             return None
         with self.lock:
-            return min(PROMPT_TARGET_BYTES, input_budget(self.config["models"][profile], output))
+            model = scene_model(self.config["models"][profile])
+            return min(PROMPT_TARGET_BYTES, input_budget(model, model["max_output"]))
 
     def review(self, job, profile, model, findings):
         if self.diagnostics is None or not findings:
@@ -467,7 +537,7 @@ class Models:
         return provider, model, self.connection_key(model["provider"], provider["base_url"], key)
 
     def call(self, profile, conversation, job, *, consent=False, automated=False, output=512, structured=True,
-             connection=None, background=None, accept_complete_json_at_limit=False):
+             connection=None, background=None, accept_complete_json_at_limit=False, check_draft=False):
         prompt_bytes = len(encode(conversation).encode("utf-8"))
         with self.lock:
             is_mock = profile == "mock"
@@ -478,6 +548,9 @@ class Models:
                 if (automated and background is None) or (not automated and not consent):
                     raise ValueError("真实模型需要手动确认或已启用的存档后台授权")
                 provider, model, key = connection or self.connection(self.config, profile)
+                if output is None:
+                    model = scene_model(model)
+                    output = model["max_output"]
                 budget = input_budget(model, output)
                 if prompt_bytes > budget:
                     world, turn_job, role = job.split(":", 2) if job.count(":") == 2 else (None, job, None)
@@ -493,6 +566,8 @@ class Models:
             diagnostic = {"prompt_bytes": prompt_bytes, "structured": structured,
                           "json_mode": "response_format" in body, "automated": automated,
                           "output_limit": min(output, model["max_output"]) if not is_mock else None}
+            if check_draft:
+                diagnostic["check_draft"] = True
             stamp = utc().isoformat()
             with closing(sqlite3.connect(self.db)) as db, db:
                 db.execute("BEGIN IMMEDIATE")
@@ -541,7 +616,10 @@ class Models:
                        ("0" if is_mock else None, "error" if error else "ok", usage["input"],
                         usage["output"], usage["hit"], usage["reasoning"], result["seconds"], status, encode(diagnostic), job))
         if error:
-            raise ValueError(f"{profile} · {failure_detail(raw, result, key)}")
+            detail = failure_detail(raw, result, key)
+            if status is not None and 200 <= status < 300 and result.get("finish_reason") == "length" and not is_mock:
+                detail += f"（本次上限 {diagnostic['output_limit']} Token）"
+            raise ValueError(f"{profile} · {detail}")
         return result["content"]
 
     def check(self, profile, *, draft=None, consent=False, owner_session=None):
@@ -571,7 +649,7 @@ class Models:
             structured = mock or "json_object" in model["capabilities"]
         conversation = check_call() if structured else [{"role": "user", "content": "Reply with OK."}]
         result = self.call(profile, conversation, "check-" + uuid4().hex, consent=consent,
-                           output=32, structured=structured, connection=connection)
+                           output=32, structured=structured, connection=connection, check_draft=draft is not None)
         if structured:
             try:
                 valid = isinstance(json.loads(result), dict)
@@ -584,4 +662,14 @@ class Models:
                 if self.draft_checks.get(owner_session) is pending:
                     self.draft_checks[owner_session] = (monotonic() + DRAFT_CHECK_SECONDS,
                                                         self.draft_fingerprint(profile, connection))
-        return {"ok": True, "model_id": model_id, "usage": self.usage()}
+        elif draft is None and not mock:
+            with self.lock:
+                try:
+                    unchanged = self.connection(self.config, profile) == connection
+                except (ValueError, OSError):
+                    unchanged = False
+                if unchanged:
+                    self.remember_default(profile)
+        verified = self.verified_profiles()
+        return {"ok": True, "model_id": model_id, "default_profile": self.default_profile(verified=verified),
+                "verified_profiles": verified, "usage": self.usage()}

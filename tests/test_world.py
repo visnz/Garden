@@ -108,7 +108,7 @@ class PromptTests(TestCase):
                 self.assertIn("关联旧事", messages[0]["content"])
                 memory = data["memory"]
                 self.assertEqual(len(memory["events"]), 4)
-                refs = {rec["id"] for rec in memory["recalled_events"]}
+                refs = {rec["id"] for key in ("recalled_events", "continuity") for rec in memory.get(key, [])}
                 self.assertEqual(refs, expected)
                 self.assertTrue(refs.issubset(data["current"]["valid_refs"]))
                 self.assertEqual(refs.intersection(data["current"]["public_refs"]), {public["id"]})
@@ -186,6 +186,24 @@ class PromptTests(TestCase):
                 refs = sorted(row["id"] for row in reduced["memory"]["events"])
                 self.assertEqual(reduced["current"]["valid_refs"], refs)
                 self.assertEqual(reduced["current"]["public_refs"], refs)
+
+    def test_recent_character_condition_survives_a_change_of_scene_and_history_trimming(self):
+        replay = Replay(fixture_definition())
+        fatigue = replay.append("carried-home", 0, event(
+            kind="move", target="window", detail="被背到窗边，仍然虚脱", text="纸夹伏在肩上，动不了。"))
+        replay.append("moved-with-cast", 1, {"op": "player_rp", "text": "玩家走到窗边。", "move_to": "window"})
+        for index in range(5):
+            replay.append(f"unrelated-{index}", index + 2, {"op": "player_rp", "text": "玩家看了一眼。"})
+        for task, actor in (("open_character", ACTOR), ("open_world", None)):
+            with self.subTest(task=task):
+                messages = build_context(replay, task, actor=actor, input_bytes=0)
+                data = json.loads(messages[1]["content"])
+                self.assertEqual([row["id"] for row in data["memory"]["continuity"]], [fatigue["id"]])
+                self.assertIn(fatigue["id"], data["current"]["public_refs"])
+                self.assertIn("切换地点不会自行解除状态", messages[0]["content"])
+        replay.append("time-passes", replay.state["version"], {"op": "advance", "minutes": 1441})
+        messages = build_context(replay, "open_character", actor=ACTOR)
+        self.assertNotIn("continuity", json.loads(messages[1]["content"])["memory"])
 
     def test_explicit_reference_recalls_correct_source_when_display_names_match(self):
         locked = fixture_definition()
@@ -440,9 +458,30 @@ class EngineTests(TestCase):
     def test_private_refs_cannot_be_promoted_by_public_proposal(self):
         world = Replay(fixture_definition())
         record = world.append("private", 0, event(detail="自己留的标记", scope="actor"))
-        with self.assertRaisesRegex(ValueError, "未公开"):
+        with self.assertRaisesRegex(ValueError, "refs.*不可公开"):
             world.append("public", 1, event(refs=[record["id"]]))
 
+    def test_relationship_requires_another_person_and_replays_the_attitude(self):
+        locked = fixture_definition()
+        locked["player"]["name"] = "乙"
+        replay = Replay(locked)
+        for target in (ACTOR, "window"):
+            with self.subTest(target=target):
+                with self.assertRaisesRegex(ValueError, "relationship 的 target 只能是其他人物"):
+                    replay.append("wrong-target", 0, event(kind="relationship", target=target))
+        change = event(kind="relationship", target="player", detail="开始愿意向乙求助")
+        replay.append("toward-player", 0, change)
+        restored = replay_records(locked, replay.events)
+        self.assertEqual(restored.state["relationships"][f"{ACTOR}:player:public"]["detail"], "开始愿意向乙求助")
+
+    def test_local_event_reports_an_extra_field_without_exposing_its_value(self):
+        replay = Replay(fixture_definition())
+        action = event("world", kind="local_event", target="window")
+        action["proposal"]["quantity"] = "不应出现在报错里的值"
+        with self.assertRaisesRegex(ValueError, "多出 quantity") as raised:
+            replay.append("extra-field", 0, action)
+        self.assertNotIn(action["proposal"]["quantity"], str(raised.exception))
+        self.assertEqual(replay.state["version"], 0)
 
 class StoreTests(TestCase):
     def setUp(self):

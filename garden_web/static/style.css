@@ -390,11 +390,14 @@ button.compact-name:hover{color:var(--deep);text-decoration:underline dotted;tex
 #action-inspiration-toggle{min-height:1.75rem;padding:.1rem .35rem;font-size:.82rem;color:var(--deep)}
 #action-inspiration-toggle::before{content:"▸";display:inline-block;margin-right:.3rem}
 #action-inspiration-toggle[aria-expanded="true"]::before{transform:rotate(90deg)}
-.action-inspiration-panel{max-height:min(8rem,24dvh);overflow:auto;overscroll-behavior:contain;padding:.5rem .65rem;
+.action-inspiration-panel{max-height:min(14rem,32dvh);overflow:auto;overscroll-behavior:contain;padding:.5rem .65rem;
   margin:.22rem 0 .45rem;border-left:2px solid #c8def0;border-radius:0 8px 8px 0;background:var(--pale);font-size:.86rem}
 .action-inspiration-panel p{margin:0;line-height:1.52;white-space:pre-wrap;overflow-wrap:anywhere}
 #action-inspiration-generate{min-height:1.9rem;padding:.22rem .5rem;font-size:.82rem}
-#action-inspiration-generate+p:not(:empty){margin-top:.32rem}
+#action-inspiration-text:not(:empty){margin-top:.4rem}
+.inspiration-draft{padding:.5rem .65rem;border:1px solid var(--line);border-radius:8px;background:var(--white)}
+.inspiration-draft+.inspiration-draft{margin-top:.4rem}
+.inspiration-draft button{min-height:1.75rem;margin-top:.2rem;padding:.1rem .35rem;font-size:.8rem}
 .action-inspiration-panel .muted{margin-top:.35rem;font-size:.78rem}
 .action-inspiration-panel #action-inspiration-target{margin:0 0 .3rem}
 .illustration-preview{display:block;width:100%;max-width:600px;height:auto;aspect-ratio:2/1;border-radius:10px;margin:.6rem 0}

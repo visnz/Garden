@@ -1,7 +1,9 @@
 import base64
 import json
 import os
+import sqlite3
 import sys
+from contextlib import closing
 from datetime import timedelta
 from http.client import HTTPConnection
 from io import BytesIO
@@ -124,6 +126,11 @@ class WebTests(TestCase):
                 response["body"]["choices"][0]["message"]["content"] = json.dumps(verdict)
             elif data["current"]["turn"].get("secondary_response") and "安静" in data["current"]["input"]["text"]:
                 response["body"]["choices"][0]["message"]["content"] = '{"kind":"pass"}'
+            else:
+                message = response["body"]["choices"][0]["message"]
+                proposal = json.loads(message["content"])
+                proposal["inner_voice"] = "女儿的心思" if data["actor"]["name"] == "女儿" else "猫的心思"
+                message["content"] = json.dumps(proposal)
             return response
 
         self.engine.models.mock.responder = simulated
@@ -137,6 +144,9 @@ class WebTests(TestCase):
         self.assertEqual(support["current"]["turn"]["scene_preview"]["speaker"], "女儿")
         self.assertNotIn("女儿独自知道的校验暗号", json.dumps(support, ensure_ascii=False))
         self.assertEqual(world["current"]["turn"]["supporting_proposal"]["actor"], "ragdoll")
+        self.assertNotIn("inner_voice", world["current"]["turn"]["supporting_proposal"])
+        self.assertNotIn("inner_voice", world["current"]["character_proposal"])
+        self.assertEqual({member["inner_voice"] for member in played["scene_status"]["cast"]}, {"女儿的心思", "猫的心思"})
         self.assertEqual(played["call_marks"][played["history"][-2]["id"]][0]["role"], "support")
         quiet = self.engine.turn("ensemble", "rp", "quiet-rp", played["version"],
                                  text="行旅人对女儿和布偶猫示意先安静一下。")
@@ -502,12 +512,17 @@ class WebTests(TestCase):
             played = self.engine.turn("trial", "rp", "finish-at-limit", before["version"],
                                       text="青栗向林栗挥手。", consent=True)
         complete.assert_called_once()
+        self.assertEqual(complete.call_args.args[2]["max_tokens"], 1024)
         self.assertTrue(any(row["speaker_id"] == "linli" and row["text"] == '林栗说："回来啦。"'
                             for row in played["history"]))
         response["body"]["choices"][0]["message"]["content"] = reply[:-2]
-        with (patch.object(models.adapter, "complete", return_value=response),
-              self.assertRaisesRegex(ValueError, "模型回复达到输出上限")):
+        models.save({"provider": "custom", "endpoint": "https://example.invalid/v1",
+                     "profile_id": "limited-role", "model_id": "synthetic", "web_output_tokens": 1536})
+        with (patch.object(models.adapter, "complete", return_value=response) as truncated,
+              self.assertRaisesRegex(ValueError, "模型回复达到输出上限.*1536 Token")):
             self.engine.turn("trial", "rp", "partial-limit", played["version"], text="青栗站在窗边。", consent=True)
+        truncated.assert_called_once()
+        self.assertEqual(truncated.call_args.args[2]["max_tokens"], 1536)
         with (patch.object(models.adapter, "complete", side_effect=TimeoutError("read timed out")),
               self.assertRaisesRegex(ValueError, "等待供应商回复超时")):
             self.engine.turn("trial", "rp", "network-timeout", played["version"], text="青栗站在窗边。", consent=True)
@@ -880,7 +895,7 @@ class WebTests(TestCase):
             self.assertEqual(models.call("local-test", prompt, "expanded-rp", consent=True), "OK")
         resumed = Garden(Path.cwd(), self.folder, vault=models.vault)
         configured = next(model for model in resumed.models.public()["models"] if model["id"] == "local-test")
-        self.assertEqual((configured["web_input_kib"], configured["default_input_bytes"]), (24, 32000))
+        self.assertEqual((configured["web_input_kib"], configured["default_input_bytes"]), (24, 31488))
         with self.assertRaisesRegex(ValueError, "正整数"):
             resumed.models.save({**profile, "web_input_kib": 0})
         reset = resumed.models.save({**profile, "web_input_kib": None})
@@ -1311,6 +1326,32 @@ class WebTests(TestCase):
         self.assertEqual(result["reply"], reply)
         self.assertEqual(result["sources"][0]["id"], target)
 
+    def test_prose_inspiration_returns_editable_text_without_writing_a_turn(self):
+        world = self.engine.create("glass", "greenhouse_trial")
+        line = "女儿摊开掌心。「铃舌明明在我手里。」"
+        self.engine.store.apply("local", "glass", "daughter-bell", world["version"], event(
+            "daughter", target="glasshouse", text=line))
+        before = self.engine.status("glass")
+        target = before["history"][-1]["id"]
+        fallback = self.engine.ooc("glass", "续写下一段", reply_to=target, prose=True)
+        self.assertIn("铃舌明明在我手里", fallback["reply"])
+        self.assertTrue(fallback["reply"].startswith("行旅人"))
+        self.assertEqual(self.engine.status("glass")["version"], before["version"])
+        models = self.engine.models
+        models.save({"provider": "custom", "endpoint": "https://example.invalid/v1",
+                     "profile_id": "narrator", "model_id": "synthetic", "key": "synthetic-key"})
+        self.engine.admin().assign_routes("glass", "prose-route", before["version"], {"world": "narrator"})
+        reply = "行旅人低头看向她的掌心。「那声音是从哪边来的？」\n\n行旅人收回手，先听了一会儿。"
+        response = {"status": 200, "seconds": 0, "body": {"choices": [
+            {"message": {"content": reply}, "finish_reason": "stop"},
+        ]}}
+        with patch.object(models.adapter, "complete", return_value=response) as complete:
+            result = self.engine.ooc("glass", "续写下一段", reply_to=target, consent=True, prose=True)
+        self.assertEqual(result["reply"], reply)
+        system, user = complete.call_args.args[2]["messages"]
+        self.assertIn("只输出小说正文", system["content"])
+        self.assertEqual(json.loads(user["content"])["接话目标"]["text"], line)
+
     def test_ooc_real_route_uses_only_world_model_and_filters_input_and_output(self):
         calls = []
 
@@ -1671,6 +1712,38 @@ class GuestHTTPTests(TestCase):
             self.assertEqual(checked["model_id"], draft["model_id"])
             self.assertEqual(checked["usage"]["api_calls"], 2)
 
+    def test_new_saves_inherit_last_verified_model_without_enabling_background_spend(self):
+        cookie = self.owner_cookie()
+        models = self.garden.models
+        gateway = {"provider": "custom", "endpoint": "https://example.invalid/v1"}
+        first = {**gateway, "profile_id": "first", "model_id": "first-model", "key": "synthetic-key"}
+        second = {**gateway, "profile_id": "second", "model_id": "second-model"}
+        response = {"status": 200, "seconds": 0, "body": {"choices": [
+            {"message": {"content": "OK"}, "finish_reason": "stop"},
+        ]}}
+        with patch.object(models.adapter, "complete", return_value=response):
+            for draft in (first, second):
+                self.assertEqual(self.request("/api/check", {"draft": draft, "consent": True}, cookie=cookie)[0], 200)
+                status, saved, _ = self.request("/api/models", draft, cookie=cookie)
+                self.assertEqual(status, 200, saved)
+                self.assertEqual(saved["default_profile"], draft["profile_id"])
+            status, checked, _ = self.request("/api/check", {"profile": "first", "consent": True}, cookie=cookie)
+            self.assertEqual(status, 200, checked)
+            self.assertEqual(checked["default_profile"], "first")
+        with patch.object(models.adapter, "complete", return_value={"status": 503, "seconds": 0, "body": {}}):
+            self.assertEqual(self.request("/api/check", {"profile": "second", "consent": True}, cookie=cookie)[0], 400)
+        self.assertEqual(self.request("/api/check", {"profile": "mock"}, cookie=cookie)[1]["default_profile"], "first")
+
+        reopened = Garden(Path.cwd(), self.folder, vault=models.vault)
+        with patch.object(reopened.models.adapter, "complete") as complete:
+            new = reopened.create("default-route", "trial")
+            complete.assert_not_called()
+        self.assertEqual(new["routes"], dict.fromkeys(("character", "world", "summary"), "first"))
+        self.assertEqual(new["background"], {"enabled": False, "character": "first", "world": "first",
+                                             "daily_limit": 6, "used": 0})
+        self.assertEqual(reopened.set_background("default-route", {"enabled": True})["background"]["world"], "first")
+        self.assertEqual(reopened.status("trial")["routes"], dict.fromkeys(("character", "world", "summary"), "mock"))
+
     def test_failed_draft_test_clears_permission_without_creating_a_profile(self):
         cookie = self.owner_cookie()
         models = self.garden.models
@@ -1689,6 +1762,35 @@ class GuestHTTPTests(TestCase):
         self.assertFalse(models.file.exists())
         self.assertEqual(models.vault.read(), {})
         self.assertNotIn("candidate", self.garden.models.config["models"])
+
+    def test_legacy_connection_checks_seed_new_save_defaults_and_allow_switching_without_a_call(self):
+        cookie = self.owner_cookie()
+        models = self.garden.models
+        gateway = {"provider": "custom", "endpoint": "https://example.invalid/v1"}
+        for name in ("older", "newer", "unverified"):
+            models.save({**gateway, "profile_id": name, "model_id": name + "-model",
+                         "key": "synthetic-default-key", "json_mode": True})
+        self.assertNotIn("default_profile", models.settings)
+        with closing(sqlite3.connect(models.db)) as db, db:
+            for index, (profile, diagnostic) in enumerate((("older", {"json": "object"}), ("newer", {"json": "object"}),
+                                                           ("unverified", {"json": "object", "check_draft": True}))):
+                db.execute("""INSERT INTO usage(stamp,job,model,reserved,outcome,provider,model_id,diagnostic)
+                              VALUES (?,?,?,?,?,?,?,?)""",
+                           (f"2026-01-01T00:00:0{index}+00:00", "check-legacy-" + profile, profile, "0", "ok",
+                            "custom", profile + "-model", json.dumps(diagnostic)))
+        self.assertEqual(models.default_profile(), "newer")
+        self.assertEqual(self.garden.create("legacy-default", "trial")["routes"]["character"], "newer")
+        with patch.object(models.adapter, "complete") as complete:
+            self.assertEqual(self.request("/api/default-model", {"profile": "older"})[0], 401)
+            status, updated, _ = self.request("/api/default-model", {"profile": "older"}, cookie=cookie)
+            self.assertEqual(status, 200, updated)
+            self.assertEqual(updated["default_profile"], "older")
+            self.assertEqual(set(updated["verified_profiles"]), {"older", "newer"})
+            self.assertEqual(self.request("/api/default-model", {"profile": "unverified"}, cookie=cookie)[0], 400)
+            complete.assert_not_called()
+        reopened = Garden(Path.cwd(), self.folder, vault=models.vault)
+        self.assertEqual(reopened.create("picked-default", "trial")["routes"]["character"], "older")
+        self.assertEqual(reopened.status("legacy-default")["routes"]["character"], "newer")
 
     def test_gateway_catalog_and_separate_routes_share_the_saved_address_and_key(self):
         cookie = self.owner_cookie()
@@ -1851,7 +1953,7 @@ class GuestHTTPTests(TestCase):
             return response
 
         self.garden.models.mock.responder = broken_world
-        turns = (("bad-references", "青栗放下明信片。", "提议引用了未获知或未公开的事件"),
+        turns = (("bad-references", "青栗放下明信片。", "世界提议校验失败：refs 引用了该 Agent 未获知或不可公开的事件。本轮未入档。"),
                  ("bad-verdict", "「我要去吃饭了。」", "世界档位 mock 返回格式有误：缺少字段 reason、initiative。本轮未入档。"))
         for step, (job, line, reason) in enumerate(turns):
             self.garden.enqueue_rp(world, job, line, routes=opened["routes"], current=start + timedelta(seconds=60 * step))
@@ -1880,6 +1982,26 @@ class GuestHTTPTests(TestCase):
         restarted.enqueue_rp(world, "game-continues", "「我回来了。」", routes=saved["routes"], current=now)
         self.assertEqual(restarted.run_pending(now + timedelta(seconds=30)), [world])
         self.assertEqual(len(restarted.status(world)["history"]), 2)
+
+    def test_restarted_save_keeps_legacy_error_details_and_recovers_original_rp(self):
+        cookie = self.owner_cookie()
+        world = "trial"
+        save = self.garden.status(world)
+        start = aware_time(save["wall_anchor"])
+        errors = ("事件字段不符合契约", "事件字段不符合契约：缺少 proposal，多出 inner_voice")
+        original = "青栗把手停在门把上。"
+        for index, message in enumerate(errors):
+            job = f"old-failed-{index}"
+            self.garden.enqueue_rp(world, job, original, routes=save["routes"], current=start)
+            self.garden.queue.finish("local", world, job, message)
+
+        restarted = Garden(Path.cwd(), self.folder, vault=SimulatedVault())
+        pending = restarted.status(world)["pending"]
+        self.assertEqual([row["error"] for row in pending], list(errors))
+        self.assertTrue(all("取回原文" in row["hint"] for row in pending))
+        status, recovered, _ = self.request("/api/discard-rp", {"world": world, "job": pending[1]["job"]}, cookie=cookie)
+        self.assertEqual(status, 200, recovered)
+        self.assertEqual(recovered["recovered_text"], original)
 
     def test_windbell_residents_continue_and_finish_without_player_input(self):
         world = "trial"
@@ -2342,6 +2464,8 @@ class GuestHTTPTests(TestCase):
             "text": "行旅人喝了口热茶。", "version": save["version"]}, cookie=owner)
         self.assertEqual(status, 200, save)
         self.assertTrue(save["inspiration"]["text"])
+        player = self.garden.store.load("local", "trial").locked["player"]["name"]
+        self.assertTrue(save["inspiration"]["text"].startswith(player))
         self.assertIn("主动灵感", self.garden.screenplay("trial", omniscient=True))
         status, save, _ = self.request("/api/narration", {"world": "trial", "version": save["version"],
             "settings": {"length": 50, "playfulness": 50, "emoji": False, "auto_inspire": False}}, cookie=owner)

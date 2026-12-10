@@ -38,7 +38,8 @@ MAX_CARD_BYTES = 250_000
 MAX_V3_BYTES = 512 * 1024
 EMPTY_PERSONALITY = "按角色的描述和经历行动。"
 V3_GARDEN_FIELDS = ("identity", "species", "gender", "appearance", "background", "speech_style", "communication",
-                    "player_address", "player_calls_character", "player_relationship", "custom_fields")
+                    "player_address", "player_calls_character", "player_relationship", "intimacy_response", "custom_fields")
+SOUNDSEA_EXTENSION = "soundsea"
 
 
 def text_field(value, name, limit, *, required=False):
@@ -82,6 +83,7 @@ def card_view(id_, entry):
     template = entry["template"]
     profile = template.get("public_profile", {})
     return {"id": id_, "builtin": entry.get("builtin", False), "template": template, "assets": [],
+            "private_exchange": SOUNDSEA_EXTENSION in entry.get("ccv3", {}).get("extensions", {}),
             "name": template["name"], "nickname": template.get("nickname", ""),
             "notes": entry.get("notes", ""), "identity": template.get("identity", ""),
             "species": template.get("species", ""), "gender": profile.get("gender", ""),
@@ -90,6 +92,7 @@ def card_view(id_, entry):
             "player_address": template.get("player_address", ""),
             "player_calls_character": template.get("player_calls_character", ""),
             "player_relationship": template.get("player_relationship", ""),
+            "intimacy_response": template.get("intimacy_response", ""),
             "custom_fields": template.get("custom_fields", [])}
 
 
@@ -281,6 +284,13 @@ def v3_data(document):
         raise ValueError("V3 标签与问候语需要文字列表")
     if "extensions" in value:
         fields(value, {"extensions": dict}, "data")
+        if SOUNDSEA_EXTENSION in value["extensions"]:
+            exchange = fields(value["extensions"][SOUNDSEA_EXTENSION],
+                              {"version": str, "source": dict}, "extensions.soundsea")
+            origin = fields(exchange["source"], {"card_id": str}, "extensions.soundsea.source")
+            text_field(origin["card_id"], "源卡 ID", 160, required=True)
+            if "revision" in origin:
+                text_field(origin["revision"], "源卡版本", 160, required=True)
     return v3_without_notes(value)
 
 
@@ -498,6 +508,8 @@ class Catalog:
             template["core_personality"] = values["personality"]
         if "speech_style" in obj:
             template["speech_style"] = text_field(obj["speech_style"], "说话方式", 4000)
+        if "intimacy_response" in obj:
+            template["intimacy_response"] = text_field(obj["intimacy_response"], "亲密行为反应", 2400)
         if "custom_fields" in obj:
             template["custom_fields"] = obj["custom_fields"]
         if "communication" in obj:
@@ -624,6 +636,7 @@ class Catalog:
                             "speech_style": template.get("speech_style"), "player_address": template.get("player_address"),
                             "player_calls_character": template.get("player_calls_character"),
                             "player_relationship": template.get("player_relationship"),
+                            "intimacy_response": template.get("intimacy_response"),
                             "custom_fields": template.get("custom_fields")}
             local_fields = {field: value for field, value in local_fields.items() if value}
             communication = template.get("life_form", {}).get("communication")
@@ -825,8 +838,18 @@ class Catalog:
             modules, characters = self._entries(self._local())
             entry = self._module(modules, id_)
             sources = self._card_sources(characters)
-            cards = {slot["card_id"]: {name: value for name, value in self._role_source(sources, slot["card_id"]).items()
-                                       if name in ("template", "ccv3")} for slot in entry["cast"]}
+            cards = {}
+            for slot in entry["cast"]:
+                card = self._role_source(sources, slot["card_id"])
+                exported = {"template": card["template"]}
+                if "ccv3" in card:
+                    source = card["ccv3"]
+                    extensions = source.get("extensions", {})
+                    if SOUNDSEA_EXTENSION in extensions:
+                        source = {**source, "extensions": {key: value for key, value in extensions.items()
+                                                           if key != SOUNDSEA_EXTENSION}}
+                    exported["ccv3"] = source
+                cards[slot["card_id"]] = exported
             document = {"format": PACKAGE_FORMAT, "version": PACKAGE_VERSION, "module": entry["mod"],
                         "cast": entry["cast"], "cards": cards, "default_player": self._default_player(entry, sources)}
             return bounded_data(document, MAX_CATALOG_BODY - 1024)

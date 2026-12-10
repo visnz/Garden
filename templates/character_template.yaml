@@ -25,6 +25,8 @@ initiative: ''
 independence: ''
 companionship_preference: ''
 player_relationship: ''
+# 记录角色对非露骨的亲密行为的反应、偏好与界限。
+intimacy_response: ''
 player_address: ''
 player_calls_character: ''
 npc_relationships: []
