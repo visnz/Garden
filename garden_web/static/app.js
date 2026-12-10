@@ -295,10 +295,14 @@ function clearInvitation() {
   state.inviteLink = "";
 }
 
+function saveTag(id) {
+  return id.split("-").pop().slice(0, 4);
+}
+
 function renderWorlds() {
   $("world-list").replaceChildren(...state.worlds.map(world => {
     const button = element("button", world.name);
-    button.append(element("small", labels[world.lifecycle]));
+    button.append(element("small", `#${saveTag(world.world)} · ${labels[world.lifecycle]}`));
     button.setAttribute("aria-current", String(state.save?.world === world.world));
     button.title = world.world;
     button.addEventListener("click", () => operation(button, () => choose(world.world)));
@@ -306,7 +310,7 @@ function renderWorlds() {
   }));
   const picker = $("share-world");
   const chosen = picker.value || state.shared;
-  picker.replaceChildren(...state.worlds.map(world => new Option(world.name, world.world)));
+  picker.replaceChildren(...state.worlds.map(world => new Option(`${world.name} #${saveTag(world.world)}`, world.world)));
   if (state.worlds.some(world => world.world === chosen)) picker.value = chosen;
 }
 
