@@ -52,6 +52,15 @@ ROUTINE_COMPANY = (
     "和{name}凑了一桌，边吃边聊了几句。",
     "拉了拉椅子挨着{name}坐下，一起用了这顿饭。",
 )
+ROUTINE_RETURN = (
+    "看时间不早，起身往家走。",
+    "把手里的事收了个尾，踏上回家的路。",
+    "打了个小小的哈欠，决定今天先回去。",
+)
+ROUTINE_SLEEP_AWAY = (
+    "在{place}找了个能躺下的角落，将就睡下了。",
+    "实在困得撑不住，就在{place}靠着睡了。",
+)
 
 
 def routine_pick(variants, *parts):
@@ -196,6 +205,33 @@ class Replay:
             return ("wake-character-" + checksum([actor, day])[:24], {"op": "wake_character", "actor": actor, "day": day})
         return None
 
+    def home_of(self, actor):
+        card = self.locked["actors"].get(actor) or {}
+        return card.get("initial_location_id") or self.locked["mod"]["opening"].get("location_id")
+
+    def route_home(self, actor, home):
+        """One step along the shortest public path home, if any."""
+        start = self.state["position"].get(actor)
+        if not start or not home or start == home:
+            return None
+        entities = self.state["entities"]
+        queue, previous = [start], {start: None}
+        for current in queue:
+            for nxt in entities.get(current, {}).get("neighbors", []):
+                if nxt in previous:
+                    continue
+                entity = entities.get(nxt, {})
+                if entity.get("kind") != "location" or entity.get("visibility") != "public":
+                    continue
+                previous[nxt] = current
+                if nxt == home:
+                    step = nxt
+                    while previous[step] != start:
+                        step = previous[step]
+                    return step
+                queue.append(nxt)
+        return None
+
     def routine_entries(self):
         """Record the current phase once, without backfilling every missed day."""
         if self.state["lifecycle"] != "active":
@@ -208,9 +244,26 @@ class Replay:
         for actor in sorted(routines, key=lambda id_: positions[id_] != site):
             routine = routines[actor]
             period, day = routine["period"], routine["day"]
-            command = "routine-" + checksum([actor, day, period])[:24]
             location = positions[actor]
-            if command in self.commands or not location:
+            if not location:
+                continue
+            if routine["phase"] in ("rest", "sleep"):
+                step = self.route_home(actor, self.home_of(actor))
+                if step:
+                    command = "routine-" + checksum([actor, day, period, location])[:24]
+                    if command in self.commands:
+                        continue
+                    text = actors[actor]["name"][:80] + routine_pick(ROUTINE_RETURN, actor, day, period, location)
+                    if self.hidden_proposal_text("起身回家" + text, "player"):
+                        continue
+                    entries.append((command, {"op": "propose", "actor": actor,
+                        "proposal": {"kind": "move", "target": step, "detail": "起身回家",
+                                     "refs": [], "visibility": "public", "text": text}}))
+                    if len(entries) == 2:
+                        break
+                    continue
+            command = "routine-" + checksum([actor, day, period])[:24]
+            if command in self.commands:
                 continue
             _, detail, descriptions = ROUTINE_PHASES[period]
             scope = "public" if location == site else "actor"
@@ -226,6 +279,9 @@ class Replay:
                     target = partner
                     name = self.state["entities"][partner]["name"]
                     description = routine_pick(ROUTINE_COMPANY, actor, partner, day, period).format(name=name[:80])
+            if routine["phase"] == "sleep" and location != self.home_of(actor):
+                place = self.state["entities"].get(location, {}).get("name") or "外面"
+                description = routine_pick(ROUTINE_SLEEP_AWAY, actor, day, period, location).format(place=place[:80])
             text = actors[actor]["name"][:80] + description
             if scope == "actor":
                 detail = f"{actor[:80]} {day} {period}"

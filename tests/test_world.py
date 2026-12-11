@@ -335,6 +335,45 @@ class EngineTests(TestCase):
         _, context = build_context(dream, "open_character", actor="keeper")
         self.assertEqual(json.loads(context["content"])["mod"]["time_mode"], "dreamlike")
 
+    def test_realistic_routine_walks_characters_home_before_sleeping(self):
+        fixture = fixture_definition()
+        mod, player = fixture["mod"], fixture["player"]
+        mod["calendar"] = {"time_mode": "realistic", "timezone": "Asia/Shanghai"}
+        clip = fixture["actors"][ACTOR]
+        keeper = {**clip, "card_id": "keeper", "name": "阿槐", "life_form_id": None,
+                  "life_form": {"needs": ["睡眠", "进食"]}}
+        locked = definition(mod, [keeper], player, start="2026-12-08T15:30:00+00:00")
+        replay = Replay(locked)
+        replay.append("outing", replay.state["version"], {"op": "propose", "actor": "keeper",
+            "proposal": {"kind": "move", "target": "window", "detail": "去窗台", "refs": [],
+                         "visibility": "public", "text": "阿槐走向工作窗台。"}})
+        self.assertEqual(replay.state["position"]["keeper"], "window")
+        entries = replay.routine_entries()
+        self.assertEqual(len(entries), 1)
+        command, entry = entries[0]
+        self.assertEqual((entry["proposal"]["kind"], entry["proposal"]["target"]), ("move", "bakery"))
+        replay.append(command, replay.state["version"], entry)
+        self.assertEqual(replay.state["position"]["keeper"], "bakery")
+        entries = replay.routine_entries()
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0][1]["proposal"]["detail"], "进入夜间睡眠")
+        self.assertNotIn("将就", entries[0][1]["proposal"]["text"])
+
+        one_way = fixture_definition()
+        one_way["mod"]["calendar"] = {"time_mode": "realistic", "timezone": "Asia/Shanghai"}
+        one_way["mod"]["locations"] = [{"id": "bakery", "name": "风铃面包房", "neighbors": ["window"]},
+                                       {"id": "window", "name": "工作窗台", "neighbors": []}]
+        locked = definition(one_way["mod"], [keeper], one_way["player"], start="2026-12-08T15:30:00+00:00")
+        replay = Replay(locked)
+        replay.append("outing", replay.state["version"], {"op": "propose", "actor": "keeper",
+            "proposal": {"kind": "move", "target": "window", "detail": "去窗台", "refs": [],
+                         "visibility": "public", "text": "阿槐走向工作窗台。"}})
+        entries = replay.routine_entries()
+        self.assertEqual(len(entries), 1)
+        proposal = entries[0][1]["proposal"]
+        self.assertEqual(proposal["kind"], "activity")
+        self.assertIn("工作窗台", proposal["text"])
+
     def test_weather_and_inner_voice_ops_validate_hide_secrets_and_replay(self):
         replay = Replay(fixture_definition())
         self.assertIsNone(replay.state["weather"])
