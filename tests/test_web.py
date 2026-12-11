@@ -2459,6 +2459,38 @@ class GuestHTTPTests(TestCase):
         self.assertEqual(status, 200, save)
         self.assertIn("想一直泡在热水里。", [member["inner_voice"] for member in save["scene_status"]["cast"]])
 
+    def test_character_agenda_is_recorded_shown_and_cleared(self):
+        owner = self.owner_cookie()
+        save = self.request("/api/save?world=trial", cookie=owner)[1]
+        self.assertTrue(all(member["agenda"] is None for member in save["scene_status"]["cast"]))
+        original = self.garden.models.mock.responder
+        seen_agendas = []
+
+        def inject(messages):
+            response = original(messages)
+            task = messages[0]["content"].split("【任务与输出契约 · ", 1)[1].split("】", 1)[0]
+            if task == "open_character":
+                data = json.loads(messages[1]["content"])
+                seen_agendas.append(data["current"].get("agenda"))
+                message = response["body"]["choices"][0]["message"]
+                content = json.loads(message["content"])
+                content["agenda"] = "" if seen_agendas[-1] else "想出门走走，顺便买点新茶叶"
+                message["content"] = json.dumps(content, ensure_ascii=False)
+            return response
+
+        self.garden.models.mock.responder = inject
+        self.addCleanup(setattr, self.garden.models.mock, "responder", original)
+        status, save, _ = self.request("/api/turn", {"world": "trial", "job": "agenda-turn-1", "kind": "rp",
+            "text": "行旅人问起今天的打算。", "version": save["version"]}, cookie=owner)
+        self.assertEqual(status, 200, save)
+        agendas = [member["agenda"] for member in save["scene_status"]["cast"] if member["agenda"]]
+        self.assertEqual(agendas, ["想出门走走，顺便买点新茶叶"])
+        status, save, _ = self.request("/api/turn", {"world": "trial", "job": "agenda-turn-2", "kind": "rp",
+            "text": "行旅人点了点头。", "version": save["version"]}, cookie=owner)
+        self.assertEqual(status, 200, save)
+        self.assertEqual(seen_agendas[1], "想出门走走，顺便买点新茶叶")
+        self.assertTrue(all(member["agenda"] is None for member in save["scene_status"]["cast"]))
+
     def test_oversized_scene_fields_are_skipped_without_losing_the_turn(self):
         owner = self.owner_cookie()
         save = self.request("/api/save?world=trial", cookie=owner)[1]

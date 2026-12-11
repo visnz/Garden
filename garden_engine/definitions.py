@@ -133,7 +133,7 @@ def starting_state(locked):
             "consumables": {id_: True for id_, item in items.items() if item.get("consumable")},
             "inventory": dict(mod["opening"].get("inventory", {})), "resident_items": {},
             "threads": {}, "routes": {}, "incidents": {}, "clock": locked["start"], "wall_anchor": locked["start"],
-            "weather": None, "inner_voices": {},
+            "weather": None, "inner_voices": {}, "agendas": {},
             "narration": {key: mod.get("narration", {}).get(key, default)
                           for key, default in {"length": 50, "playfulness": 50, "emoji": False}.items()},
             "lifecycle": "active", "version": 0}

@@ -215,6 +215,13 @@ def build_context(replay, task, *, actor=None, scene_input=None, character_propo
         current["player"] = profile_view(locked["player"], ("name", "nickname", "species", "gender", "appearance"))
     if state.get("weather"):
         current["weather"] = state["weather"]
+    agendas = state.get("agendas", {})
+    if viewer == "world":
+        known_agendas = {id_: agendas[id_] for id_ in locked["actors"] if id_ in agendas}
+        if known_agendas:
+            current["actor_agendas"] = known_agendas
+    elif viewer in agendas:
+        current["agenda"] = agendas[viewer]
     scene = player_site if viewer == "world" else viewer_site
     company = {id_: cast_card for id_, cast_card in locked["actors"].items()
                if id_ != viewer and scene is not None and state["position"].get(id_) == scene}

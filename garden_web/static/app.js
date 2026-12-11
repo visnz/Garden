@@ -1809,6 +1809,7 @@ function renderSceneStatus(save) {
     bits.push(member.routine ?? member.activity ?? "");
     chip.append(element("span", bits.filter(Boolean).join(" · "), "muted"));
     if (member.inner_voice) chip.append(element("q", member.inner_voice, "voice"));
+    if (member.agenda) chip.append(element("span", "打算：" + member.agenda, "agenda muted"));
     return chip;
   });
   box.replaceChildren(element("span", overview || "—", "scene-overview muted"), ...chips);

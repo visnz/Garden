@@ -160,7 +160,7 @@ def recovery_hint(error):
 
 def public_proposal(proposal):
     if proposal["visibility"] == "public":
-        return {field: value for field, value in proposal.items() if field not in ("text", "inner_voice")}
+        return {field: value for field, value in proposal.items() if field not in ("text", "inner_voice", "agenda")}
     return {field: proposal[field] for field in ("kind", "target", "visibility")}
 
 
@@ -668,7 +668,8 @@ class Garden:
                          "location": place.get("name"), "here": state["position"].get(id_) == site,
                          "routine": ROUTINE_LABELS.get(routine["phase"]) if routine else None,
                          "activity": activity,
-                         "inner_voice": state["inner_voices"].get(id_) if voices_on else None})
+                         "inner_voice": state["inner_voices"].get(id_) if voices_on else None,
+                         "agenda": state.get("agendas", {}).get(id_) if voices_on else None})
         scene = entities.get(site, {})
         return {"weather": state.get("weather"), "site": scene.get("name"), "cast": cast}
 
@@ -1704,13 +1705,18 @@ class Garden:
         expanded = []
         for command, event in entries:
             voice = None
+            agenda = None
             if event["op"] == "propose" and event["actor"] != "world":
                 voice = event["proposal"].get("inner_voice")
+                agenda = event["proposal"].get("agenda")
                 event = proposal_event(event["actor"], event["proposal"])
             expanded.append((command, event))
             if type(voice) is str and voice.strip():
                 expanded.append((command + "-voice", {"op": "inner_voice", "actor": event["actor"],
                                                       "text": voice.strip()[:60]}))
+            if type(agenda) is str:
+                expanded.append((command + "-agenda", {"op": "agenda", "actor": event["actor"],
+                                                       "text": agenda.strip()[:120]}))
 
         def apply(events):
             if not queued:
@@ -1792,6 +1798,10 @@ class Garden:
             raise ValueError(f"角色档位 {profile} 已返回。{error} 本轮未入档，尚未调用世界模型。") from error
         if proposal and location is not None and proposal["kind"] == "observe" and proposal["target"] is None:
             proposal["target"] = location
+        self.clean_extras(pending, proposal, actor, base)
+        return proposal
+
+    def clean_extras(self, pending, proposal, actor, base):
         if proposal and "inner_voice" in proposal:
             voice = proposal["inner_voice"]
             if len(voice) > 60 or unseen_in_text(voice, forbidden_words(pending.locked, pending.events, actor)):
@@ -1799,7 +1809,13 @@ class Garden:
                 self.diagnostics.write("turn", "character_validation", "skipped", world=world_name, job=job,
                                        validation="inner_voice")
                 proposal.pop("inner_voice")
-        return proposal
+        if proposal and "agenda" in proposal:
+            agenda = proposal["agenda"]
+            if len(agenda) > 120 or unseen_in_text(agenda, forbidden_words(pending.locked, pending.events, actor)):
+                world_name, job = base.split(":", 1)
+                self.diagnostics.write("turn", "character_validation", "skipped", world=world_name, job=job,
+                                       validation="agenda")
+                proposal.pop("agenda")
 
     def parse_proposal(self, raw, *, can_invite=False, can_pass=False):
         raw = model_json(raw)
@@ -1826,6 +1842,8 @@ class Garden:
             proposal["invite"] = item["invite"]
         if type(item.get("inner_voice")) is str and item["inner_voice"].strip():
             proposal["inner_voice"] = item["inner_voice"].strip()
+        if type(item.get("agenda")) is str:
+            proposal["agenda"] = item["agenda"].strip()
         return proposal
 
     def set_background(self, world, settings):
@@ -2030,6 +2048,7 @@ class Garden:
             raise
         if role == "character":
             proposal = self.parse_proposal(answer)
+            self.clean_extras(pending, proposal, actor, f"{world}:{job}")
             author = actor
         else:
             raw, weather = pop_weather(model_json(answer))

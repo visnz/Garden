@@ -15,7 +15,7 @@ from .api import encode, read_json
 FIXTURES_PATH = Path(__file__).with_name("fixtures.json")
 FIXTURES = read_json(FIXTURES_PATH)
 START = datetime.fromisoformat("2026-05-10T09:00:00+08:00")
-INPUT_LIMIT = {"check": 4096, "screen": 6144, "long": 12288, "open": 16384}
+INPUT_LIMIT = {"check": 4096, "screen": 6144, "long": 12288, "open": 18432}
 
 
 def messages(task, context):

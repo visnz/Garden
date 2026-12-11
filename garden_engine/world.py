@@ -17,7 +17,7 @@ WORLD_ACTIONS = {"idle", "observe", "local_event", "thread", "discover", "inform
                  "new_location"} | ITEM_ACTIONS
 PROPOSAL = {"kind", "target", "detail", "refs", "visibility", "text"}
 PROPOSAL_EVENT_FIELDS = {"op", "actor", "proposal"}
-CHARACTER_RESPONSE_EXTRAS = {"inner_voice", "invite"}
+CHARACTER_RESPONSE_EXTRAS = {"inner_voice", "invite", "agenda"}
 PLAYER_RP_LIMIT = 1000
 TASK_ROUTES = {"character", "world", "summary"}
 ROUTINE_PHASES = {
@@ -354,6 +354,17 @@ class Replay:
                     or unseen_in_text(text, forbidden_words(self.locked, self.events, actor))):
                 raise ValueError("角色心声需要 1–60 字且不涉及他人私密")
             self.state["inner_voices"][actor] = text.strip()
+        elif op == "agenda":
+            operation(event, {"op", "actor", "text"})
+            actor, text = event["actor"], event["text"]
+            if (status != "active" or type(actor) is not str or actor not in self.locked["actors"]
+                    or type(text) is not str or len(text.strip()) > 120
+                    or unseen_in_text(text, forbidden_words(self.locked, self.events, actor))):
+                raise ValueError("角色议程需要不超过 120 字且不涉及他人私密")
+            if text.strip():
+                self.state["agendas"][actor] = text.strip()
+            else:
+                self.state["agendas"].pop(actor, None)
         elif op == "digest":
             operation(event, {"op", "text", "refs"})
             text, refs = event["text"], event["refs"]
