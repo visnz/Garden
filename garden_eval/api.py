@@ -76,7 +76,13 @@ def request_json(provider, key, path, timeout=20, body=None, *, max_response_byt
     })
     start = time.monotonic()
     try:
-        handlers = [NoRedirect(), ProxyHandler({})] if local else [NoRedirect()]
+        proxy = provider.get("proxy")
+        if local:
+            handlers = [NoRedirect(), ProxyHandler({})]
+        elif proxy:
+            handlers = [NoRedirect(), ProxyHandler({"http": proxy, "https": proxy})]
+        else:
+            handlers = [NoRedirect()]
         with build_opener(*handlers).open(request, timeout=timeout) as response:
             raw = response.read(max_response_bytes + 1)
             status = response.status

@@ -233,6 +233,7 @@ class Models:
         self.diagnostics = diagnostics
         self.db = self.root / "usage.sqlite3"
         self.settings = json.loads(self.file.read_text(encoding="utf-8")) if self.file.is_file() else {}
+        self.proxy_url = self.settings.get("proxy_url") or ""
         self.config = self.settings.get("profiles") or load_profiles(config_path)
         validate_profiles(self.config, require_prices=False)
         for model in self.config["models"].values():
@@ -268,7 +269,7 @@ class Models:
                                   "label": value.get("label"),
                                   "prompt_review": bool(value.get("prompt_review"))}
             verified = self.verified_profiles()
-            return {"providers": providers,
+            return {"providers": providers, "proxy_url": self.proxy_url,
                     "models": [{"id": key, "provider": model["provider"], "model_id": model["model_id"],
                                 "json_mode": "json_object" in model["capabilities"],
                                 "web_input_kib": model.get("web_input_kib"),
@@ -310,6 +311,23 @@ class Models:
             if profile is not None and self.profile_available(profile):
                 return profile
             return next(iter(self.verified_profiles() if verified is None else verified), "mock")
+
+    def set_proxy(self, url):
+        url = "" if url is None else url
+        if type(url) is not str or len(url) > 200:
+            raise ValueError("代理地址无效")
+        url = url.strip()
+        if url:
+            parts = urlsplit(url)
+            if parts.scheme not in ("http", "https") or not parts.hostname:
+                raise ValueError("代理地址需要以 http:// 或 https:// 开头，例如 http://127.0.0.1:7890")
+        with self.lock:
+            settings = {**self.settings, "proxy_url": url}
+            if settings != self.settings:
+                atomic_text(self.file, encode(settings))
+                self.settings = settings
+            self.proxy_url = url
+            return self.public()
 
     def set_default_profile(self, profile):
         with self.lock:
@@ -416,7 +434,10 @@ class Models:
             saved = self.config["providers"].get(provider_id, {})
             path = (saved.get("models_path") if saved.get("base_url") == endpoint else None) or "/models"
             key = self.connection_key(provider_id, endpoint, supplied)
-        result = request_json({"base_url": endpoint}, key, path, timeout=12)
+        target = {"base_url": endpoint}
+        if self.proxy_url:
+            target["proxy"] = self.proxy_url
+        result = request_json(target, key, path, timeout=12)
         status, body = result["status"], result.get("body")
         manual = "可手动填写供应商提供的模型 ID。"
         if status is None or not 200 <= status < 300:
@@ -549,6 +570,8 @@ class Models:
                 if (automated and background is None) or (not automated and not consent):
                     raise ValueError("真实模型需要手动确认或已启用的存档后台授权")
                 provider, model, key = connection or self.connection(self.config, profile)
+                if self.proxy_url:
+                    provider = {**provider, "proxy": self.proxy_url}
                 if output is None:
                     model = scene_model(model)
                     output = model["max_output"]

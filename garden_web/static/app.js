@@ -1931,6 +1931,7 @@ function renderSettings(settings, fillProvider = false, checkProfile = $("check-
       ?? settings.models.find(item => settings.providers[item.provider]?.has_key) : null;
   modelOptions($("check-profile"), checkProfile || firstReady?.id || "mock", true);
   renderDefaultModel(settings.default_profile);
+  $("proxy-url").value = settings.proxy_url ?? "";
   if (fillProvider) {
     const selected = settings.models.find(item => item.id === checkProfile) ?? firstReady;
     renderProviders(selected?.provider ?? ($("provider").options.length ? $("provider").value : undefined));
@@ -1957,6 +1958,13 @@ click("set-default-model", async () => {
   const selected = $("check-profile").value;
   renderSettings(await api("default-model", {profile: selected}), false, selected);
   notice("新档默认档位已保存。");
+});
+
+$("proxy-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  const proxy = $("proxy-url").value.trim();
+  renderSettings(await api("proxy", {proxy_url: proxy}), false);
+  notice(proxy ? "代理已保存，之后的 API 调用都会经过这个本地端口。" : "已清空代理，恢复直连。");
 });
 
 let traceStamp = "";

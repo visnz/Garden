@@ -520,6 +520,8 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("请选择生成或撤销邀请")
         if path == "/api/models":
             return garden.models.save(obj, owner_session=session_digest(self.owner_token()))
+        if path == "/api/proxy":
+            return garden.models.set_proxy(obj.get("proxy_url"))
         if path == "/api/default-model":
             return garden.models.set_default_profile(obj.get("profile"))
         if path == "/api/image-settings":

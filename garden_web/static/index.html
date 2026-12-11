@@ -636,6 +636,10 @@
               <button id="check-model" class="secondary" type="button">测试所选档位</button>
               <button id="set-default-model" class="quiet" type="button" disabled>设为新档默认</button>
             </div>
+            <form id="proxy-form" class="row proxy-row">
+              <label class="wide">本地代理（可选）<input id="proxy-url" type="text" maxlength="200" placeholder="例如 http://127.0.0.1:7890 · 留空表示直连"></label>
+              <button id="save-proxy" class="secondary" type="submit">保存代理</button>
+            </form>
             <p id="default-model-profile" class="muted" aria-live="polite"></p>
           </div>
           <div id="model-image" hidden>

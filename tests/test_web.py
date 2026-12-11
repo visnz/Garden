@@ -860,6 +860,25 @@ class WebTests(TestCase):
         self.assertFalse(resumed.status("background-copy")["background"]["enabled"])
         self.assertFalse(resumed.create("fresh-trial", "trial")["background"]["enabled"])
 
+    def test_proxy_setting_is_validated_passed_to_transport_and_persisted(self):
+        models = self.engine.models
+        for invalid in ("socks5://127.0.0.1:7890", "127.0.0.1:7890", "http://"):
+            with self.assertRaisesRegex(ValueError, "http"):
+                models.set_proxy(invalid)
+        self.assertEqual(models.set_proxy("http://127.0.0.1:7890")["proxy_url"], "http://127.0.0.1:7890")
+        profile = {"provider": "custom", "endpoint": "https://proxy-target.invalid/v1",
+                   "profile_id": "proxy-test", "model_id": "test"}
+        models.save({**profile, "key": "synthetic-proxy-key"})
+        response = {"status": 200, "seconds": 0, "body": {"choices": [
+            {"message": {"content": "OK"}, "finish_reason": "stop"}]}}
+        with patch.object(models.adapter, "complete", return_value=response) as complete:
+            self.assertEqual(models.call("proxy-test", [{"role": "user", "content": "hi"}], "proxy-job",
+                                         consent=True), "OK")
+            self.assertEqual(complete.call_args.args[0]["proxy"], "http://127.0.0.1:7890")
+        resumed = Garden(Path.cwd(), self.folder, vault=models.vault)
+        self.assertEqual(resumed.models.public()["proxy_url"], "http://127.0.0.1:7890")
+        self.assertEqual(resumed.models.set_proxy("")["proxy_url"], "")
+
     def test_directory_and_map_discover_entities_from_public_story_not_player_guess(self):
         initial = self.engine.directory("trial")
         self.assertEqual({entity["id"] for entity in initial["entities"]}, {"home", "town", "player", "linli"})
@@ -1910,6 +1929,12 @@ class GuestHTTPTests(TestCase):
                                           cookie=cookie)
         self.assertEqual(status, 200, changed)
         self.assertEqual(changed["background"], {**settings, "daily_limit": 8, "used": 0})
+        self.assertEqual(self.request("/api/proxy", {"proxy_url": "http://127.0.0.1:7890"})[0], 401)
+        status, saved, _ = self.request("/api/proxy", {"proxy_url": "http://127.0.0.1:7890"}, cookie=cookie)
+        self.assertEqual(status, 200, saved)
+        self.assertEqual(saved["proxy_url"], "http://127.0.0.1:7890")
+        status, saved, _ = self.request("/api/proxy", {"proxy_url": ""}, cookie=cookie)
+        self.assertEqual((status, saved["proxy_url"]), (200, ""))
 
     def test_only_owner_confirmation_creates_the_suggested_npc_in_that_save(self):
         cookie = self.owner_cookie()
