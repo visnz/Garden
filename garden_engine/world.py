@@ -21,12 +21,41 @@ CHARACTER_RESPONSE_EXTRAS = {"inner_voice", "invite"}
 PLAYER_RP_LIMIT = 1000
 TASK_ROUTES = {"character", "world", "summary"}
 ROUTINE_PHASES = {
-    "night": ("sleep", "进入夜间睡眠", "就近找了个可以歇脚的位置，安静地睡下了。"),
-    "breakfast": ("meal", "吃早餐", "接着手边的事情前，先吃了几口早饭。"),
-    "lunch": ("meal", "吃午饭", "先停下手里的事情，慢慢吃了些午饭。"),
-    "dinner": ("meal", "吃晚饭", "等手边安静下来，给自己留了一会儿吃晚饭。"),
-    "evening": ("rest", "晚间休息", "放缓了动作，留出一小段安静的时间歇息。"),
+    "night": ("sleep", "进入夜间睡眠", (
+        "就近找了个可以歇脚的位置，安静地睡下了。",
+        "合上眼睛，不一会儿就沉进了睡梦里。",
+        "蜷在熟悉的位置，呼吸慢慢变得绵长。",
+    )),
+    "breakfast": ("meal", "吃早餐", (
+        "接着手边的事情前，先吃了几口早饭。",
+        "趁着早晨的清静，简单吃了顿早饭。",
+        "慢悠悠地解决了早饭，顺便发了会儿呆。",
+    )),
+    "lunch": ("meal", "吃午饭", (
+        "先停下手里的事情，慢慢吃了些午饭。",
+        "日头正高，搁下手头的事去吃了午饭。",
+        "扒了几口午饭，算是给上午一个交代。",
+    )),
+    "dinner": ("meal", "吃晚饭", (
+        "等手边安静下来，给自己留了一会儿吃晚饭。",
+        "天黑前吃了顿踏实的晚饭。",
+        "忙完一阵，终于坐下来好好吃了顿晚饭。",
+    )),
+    "evening": ("rest", "晚间休息", (
+        "放缓了动作，留出一小段安静的时间歇息。",
+        "靠着椅背闭目养神，让自己松了口气。",
+        "把剩下的事推到明天，先歇一会儿。",
+    )),
 }
+ROUTINE_COMPANY = (
+    "给{name}留了个位置，自己也停下来吃了几口。",
+    "和{name}凑了一桌，边吃边聊了几句。",
+    "拉了拉椅子挨着{name}坐下，一起用了这顿饭。",
+)
+
+
+def routine_pick(variants, *parts):
+    return variants[int(checksum([*parts])[:8], 16) % len(variants)]
 
 
 def visible(visibility, owner, viewer):
@@ -183,9 +212,10 @@ class Replay:
             location = positions[actor]
             if command in self.commands or not location:
                 continue
-            _, detail, description = ROUTINE_PHASES[period]
+            _, detail, descriptions = ROUTINE_PHASES[period]
             scope = "public" if location == site else "actor"
             target = location
+            description = routine_pick(descriptions, actor, day, period)
             if routine["phase"] == "meal":
                 company = [other for other in actors if other != actor and positions[other] == location
                            and routines.get(other, {}).get("period") == period]
@@ -195,7 +225,7 @@ class Replay:
                 if partner and (partner not in actors or actor < partner):
                     target = partner
                     name = self.state["entities"][partner]["name"]
-                    description = f"给{name[:80]}留了个位置，自己也停下来吃了几口。"
+                    description = routine_pick(ROUTINE_COMPANY, actor, partner, day, period).format(name=name[:80])
             text = actors[actor]["name"][:80] + description
             if scope == "actor":
                 detail = f"{actor[:80]} {day} {period}"

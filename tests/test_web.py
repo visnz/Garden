@@ -847,9 +847,10 @@ class WebTests(TestCase):
         failed = {"status": 504, "seconds": 0, "error": "synthetic timeout"}
         with patch.object(resumed.models.adapter, "complete", return_value=failed) as complete:
             self.assertEqual(resumed.run_due(second), [])
-            self.assertEqual(resumed.status("trial")["background"]["used"], 2)
+            self.assertEqual(resumed.status("trial")["background"]["used"], 1)
             self.assertEqual(resumed.run_due(second + timedelta(hours=1)), [])
-            complete.assert_called_once()
+            self.assertEqual(resumed.status("trial")["background"]["used"], 1)
+            self.assertEqual(complete.call_count, 2)
             provider, key, body, _ = complete.call_args.args
             self.assertEqual((provider["base_url"], key, body["model"]),
                              (gateways[1]["endpoint"], gateways[1]["key"], gateways[1]["model_id"]))
@@ -1899,7 +1900,7 @@ class GuestHTTPTests(TestCase):
         request = {"world": "trial", "settings": settings}
         self.assertEqual(self.request("/api/background", request)[0], 401)
         self.assertEqual(self.request("/api/background", {**request, "world": "absent"}, cookie=cookie)[0], 404)
-        for invalid in ({**settings, "daily_limit": 0}, {**settings, "enabled": True}):
+        for invalid in ({**settings, "daily_limit": 0}, {**settings, "daily_limit": 241}, {**settings, "enabled": True}):
             self.assertEqual(self.request("/api/background", {**request, "settings": invalid}, cookie=cookie)[0], 400)
         status, saved, _ = self.request("/api/background", request, cookie=cookie)
         self.assertEqual(status, 200, saved)

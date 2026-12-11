@@ -441,7 +441,8 @@ class Models:
 
     @staticmethod
     def background_used(db, world, now):
-        return db.execute("""SELECT COUNT(*) FROM usage WHERE background_world=? AND stamp>=?""",
+        return db.execute("""SELECT COUNT(*) FROM usage
+                             WHERE background_world=? AND stamp>=? AND outcome='ok'""",
                           (world, (now - timedelta(hours=24)).isoformat())).fetchone()[0]
 
     def background(self, world, lineage, *, default="mock"):
@@ -456,8 +457,8 @@ class Models:
             db.execute("BEGIN IMMEDIATE")
             updated = {**self.read_background(db, world, lineage, default), **settings}
             enabled, character, world_profile, limit = (updated[k] for k in ("enabled", "character", "world", "daily_limit"))
-            if type(enabled) is not bool or type(limit) is not int or not 1 <= limit <= 24:
-                raise ValueError("请选择后台开关和 1–24 次的 24 小时调用上限")
+            if type(enabled) is not bool or type(limit) is not int or not 1 <= limit <= 240:
+                raise ValueError("请选择后台开关和 1–240 次的 24 小时调用上限")
             if any(type(profile) is not str for profile in (character, world_profile)):
                 raise ValueError("后台模型档位无效")
             if enabled and character == world_profile == "mock":
