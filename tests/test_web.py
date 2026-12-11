@@ -179,6 +179,91 @@ class WebTests(TestCase):
         self.assertEqual(requests[-1]["current"]["turn"]["actor_positions"]["daughter"], "platform")
         self.assertEqual(self.engine.store.load("local", "glass").state["position"]["daughter"], "platform")
 
+    def test_rp_without_any_character_on_scene_is_logged(self):
+        save = self.engine.create("glass", "greenhouse_trial")
+        version = save["version"]
+        for index, actor in enumerate(("daughter", "ragdoll")):
+            self.engine.store.apply("local", "glass", f"away-{actor}", version, event(
+                actor, kind="move", target="platform", detail="到站台查看", text="走向林间站台。"))
+            version += 1
+        before = len(self.engine.status("glass")["history"])
+        played = self.engine.turn("glass", "rp", "alone-rp", version, text="行旅人独自坐着发呆。")
+        speakers = [row["speaker"] for row in played["history"][before:]]
+        self.assertNotIn("女儿", speakers)
+        self.assertNotIn("布偶猫", speakers)
+        logged = [row for row in self.engine.diagnostics.recent()
+                  if row["action"] == "character" and row["fields"].get("validation") == "no_character_on_scene"]
+        self.assertTrue(logged)
+
+    def test_world_can_confirm_the_players_move_in_the_verdict(self):
+        save = self.engine.create("glass", "greenhouse_trial")
+
+        def simulated(messages):
+            data = json.loads(messages[1]["content"])
+            response = mock_story(messages)
+            if not data["actor"]:
+                verdict = {"decision": "allow", "reason": "叙述已抵达站台", "player_move_to": "platform",
+                           "initiative": {"kind": "observe", "target": "platform", "detail": "站台风大",
+                                          "text": "站台上的风穿过广告牌。", "visibility": "public", "refs": []}}
+                response["body"]["choices"][0]["message"]["content"] = json.dumps(verdict)
+            return response
+
+        self.engine.models.mock.responder = simulated
+        self.engine.turn("glass", "rp", "verdict-move", save["version"], text="行旅人离开温室，踏上了旅途。")
+        self.assertEqual(self.engine.store.load("local", "glass").state["position"]["player"], "platform")
+
+    def test_world_move_confirmation_must_target_a_public_neighbor(self):
+        save = self.engine.create("glass", "greenhouse_trial")
+
+        def simulated(messages):
+            data = json.loads(messages[1]["content"])
+            response = mock_story(messages)
+            if not data["actor"]:
+                verdict = {"decision": "allow", "reason": "现场允许", "player_move_to": "glasshouse",
+                           "initiative": None}
+                response["body"]["choices"][0]["message"]["content"] = json.dumps(verdict)
+            return response
+
+        self.engine.models.mock.responder = simulated
+        self.engine.turn("glass", "rp", "bad-move", save["version"], text="行旅人原地坐下。")
+        self.assertEqual(self.engine.store.load("local", "glass").state["position"]["player"], "glasshouse")
+        logged = [row for row in self.engine.diagnostics.recent()
+                  if row["fields"].get("validation") == "player_move"]
+        self.assertTrue(logged)
+
+    def test_empty_turn_repairs_a_world_reply_that_portrayed_a_character(self):
+        save = self.engine.create("glass", "greenhouse_trial")
+        version = save["version"]
+        for actor in ("daughter", "ragdoll"):
+            self.engine.store.apply("local", "glass", f"repair-away-{actor}", version, event(
+                actor, kind="move", target="platform", detail="到站台查看", text="走向林间站台。"))
+            version += 1
+        calls = []
+
+        def simulated(messages):
+            data = json.loads(messages[1]["content"])
+            response = mock_story(messages)
+            if not data["actor"]:
+                calls.append(data["current"]["turn"].get("repair_note"))
+                if calls[-1] is None:
+                    verdict = {"decision": "allow", "reason": "现场允许",
+                               "initiative": {"kind": "observe", "target": "glasshouse", "detail": "代写角色",
+                                              "text": "女儿抬起头。「你回来啦。」", "visibility": "public", "refs": []}}
+                else:
+                    verdict = {"decision": "allow", "reason": "按退回意见重写",
+                               "initiative": {"kind": "observe", "target": "glasshouse", "detail": "温室安静",
+                                              "text": "玻璃上的雾气慢慢滑落成线。", "visibility": "public", "refs": []}}
+                response["body"]["choices"][0]["message"]["content"] = json.dumps(verdict)
+            return response
+
+        self.engine.models.mock.responder = simulated
+        played = self.engine.turn("glass", "rp", "repair-rp", version, text="行旅人独自坐着发呆。")
+        self.assertEqual(len(calls), 2)
+        self.assertIsNone(calls[0])
+        self.assertIn("退回", calls[1])
+        self.assertEqual(played["history"][-1]["speaker"], "世界")
+        self.assertIn("雾气", played["history"][-1]["text"])
+
     def test_player_travel_is_committed_only_after_world_approval_and_routes_rp_to_destination(self):
         self.engine.create("glass", "greenhouse_trial")
         save = self.engine.status("glass")

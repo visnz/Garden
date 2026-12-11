@@ -113,6 +113,7 @@ def model_format_error(raw):
 def clean_verdict(raw):
     """Parse a world verdict; undeclared top-level extras are dropped (and reported) instead of
     failing the whole turn. Missing or mistyped declared fields still fail."""
+    reserved = set(VERDICT) | {"split_after", "player_move_to"}
     try:
         def unique(pairs):
             obj = dict(pairs)
@@ -124,8 +125,8 @@ def clean_verdict(raw):
         return None, []
     if type(parsed) is not dict:
         return None, []
-    dropped = sorted(key for key in parsed if key not in VERDICT and key != "split_after")
-    obj = {key: parsed[key] for key in parsed if key in VERDICT or key == "split_after"}
+    dropped = sorted(key for key in parsed if key not in reserved)
+    obj = {key: parsed[key] for key in parsed if key in reserved}
     for field, expected in VERDICT.items():
         if field not in obj or type(obj[field]) not in (expected if isinstance(expected, tuple) else (expected,)):
             return None, dropped
@@ -1470,6 +1471,9 @@ class Garden:
                 actor = available[(available.index(previous) + 1) % len(available)]
             if mentioned:
                 actor = mentioned[0]
+            if kind == "rp" and actor is None:
+                self.diagnostics.write("turn", "character", "skipped", world=world, job=job,
+                                       validation="characters_asleep" if candidates else "no_character_on_scene")
             if kind == "auto":
                 return self.autonomous_step(world, job, version, pending, entries, actor, replay)
             scene_input = ("rp", scene_text) if kind == "rp" else None
@@ -1529,17 +1533,35 @@ class Garden:
                     world_turn["message_parts"] = [part[1] for part in queued[2]]
             if support_proposal:
                 world_turn["supporting_proposal"] = {"actor": support, **public_proposal(support_proposal)}
-            response = self.models.call(route_world, build_context(
-                pending, "open_world", character_proposal=public_proposal(proposal) if proposal else None,
-                scene_input=scene_input, turn=world_turn,
-                input_bytes=self.models.context_budget(route_world)), base + ":world",
-                consent=consent, automated=kind == "auto", output=None, accept_complete_json_at_limit=True)
-            raw, weather = pop_weather(model_json(response))
-            verdict, dropped = clean_verdict(raw)
-            if dropped:
-                self.diagnostics.write("turn", "world_validation", "skipped", world=world, job=job,
-                                       profile=route_world, validation="extra_fields",
-                                       fields="、".join(dropped)[:120])
+            hidden_entities = [name for e in replay.state["entities"].values() if e["visibility"] != "public"
+                               for name in [e["name"], *e["aliases"]]]
+
+            def call_world(turn_data, suffix):
+                response = self.models.call(route_world, build_context(
+                    pending, "open_world", character_proposal=public_proposal(proposal) if proposal else None,
+                    scene_input=scene_input, turn=turn_data,
+                    input_bytes=self.models.context_budget(route_world)), base + suffix,
+                    consent=consent, automated=kind == "auto", output=None, accept_complete_json_at_limit=True)
+                raw, weather = pop_weather(model_json(response))
+                verdict, dropped = clean_verdict(raw)
+                if dropped:
+                    self.diagnostics.write("turn", "world_validation", "skipped", world=world, job=job,
+                                           profile=route_world, validation="extra_fields",
+                                           fields="、".join(dropped)[:120])
+                if not verdict:
+                    self.diagnostics.write("turn", "world_validation", "error", world=world, job=job,
+                                           profile=route_world, validation=model_format_error(raw))
+                    raise ValueError(f"世界档位 {route_world} 返回格式有误：{model_format_error(raw)}。本轮未入档。")
+                if verdict["decision"] not in {"allow", "reject"}:
+                    raise ValueError(f"世界档位 {route_world} 返回格式有误：decision 应为 allow 或 reject。本轮未入档。")
+                if not 1 <= len(verdict["reason"].strip()) <= 180:
+                    raise ValueError(f"世界档位 {route_world} 返回格式有误：reason 需要 1–180 字。本轮未入档。")
+                if (unseen_in_text(verdict["reason"], forbidden_words(replay.locked, replay.events, "player"))
+                        or unseen_in_text(verdict["reason"], hidden_entities)):
+                    raise ValueError("世界模型的说明含未公开信息，本轮未入档")
+                return verdict, weather
+
+            verdict, weather = call_world(world_turn, ":world")
             if queued:
                 self.queue.require_claim(OWNER, world, *queued[:2])
                 if verdict is not None and "split_after" in verdict:
@@ -1548,19 +1570,6 @@ class Garden:
                             and 0 < cut < len(queued[2])):
                         self.queue.split(OWNER, world, *queued, cut, max(current, utc()).timestamp())
                         raise SupersededRP()
-            hidden_entities = [name for e in replay.state["entities"].values() if e["visibility"] != "public"
-                               for name in [e["name"], *e["aliases"]]]
-            if not verdict:
-                self.diagnostics.write("turn", "world_validation", "error", world=world, job=job,
-                                       profile=route_world, validation=model_format_error(raw))
-                raise ValueError(f"世界档位 {route_world} 返回格式有误：{model_format_error(raw)}。本轮未入档。")
-            if verdict["decision"] not in {"allow", "reject"}:
-                raise ValueError(f"世界档位 {route_world} 返回格式有误：decision 应为 allow 或 reject。本轮未入档。")
-            if not 1 <= len(verdict["reason"].strip()) <= 180:
-                raise ValueError(f"世界档位 {route_world} 返回格式有误：reason 需要 1–180 字。本轮未入档。")
-            if (unseen_in_text(verdict["reason"], forbidden_words(replay.locked, replay.events, "player"))
-                    or unseen_in_text(verdict["reason"], hidden_entities)):
-                raise ValueError("世界模型的说明含未公开信息，本轮未入档")
             if verdict["decision"] == "reject" and kind == "rp":
                 self.diagnostics.write("turn", kind, "rejected", world=world, job=job, version=version)
                 return {"rejected": True, "reason": verdict["reason"], **self.status(world)}
@@ -1569,6 +1578,28 @@ class Garden:
                 self.diagnostics.write("turn", "world_validation", "skipped", world=world, job=job,
                                        validation="character_voice")
                 initiative = None
+                if kind == "rp" and proposal is None:
+                    repair_turn = {**world_turn, "repair_note": (
+                        "上一稿代写了角色的动作或台词，被程序退回，没有入档。"
+                        "请只写环境、物品、氛围或世界自身的变化，不要替任何角色行动或说话。")}
+                    verdict, weather = call_world(repair_turn, ":world-repair")
+                    initiative = verdict["initiative"] if verdict["decision"] == "allow" else None
+                    if world_portrays_character(initiative, cards):
+                        self.diagnostics.write("turn", "world_validation", "skipped", world=world, job=job,
+                                               validation="character_voice")
+                        initiative = None
+            verdict_move = verdict.pop("player_move_to", None)
+            if verdict_move is not None:
+                destination = pending.state["entities"].get(verdict_move) if type(verdict_move) is str else None
+                origin_entity = replay.state["entities"].get(origin, {})
+                if (kind == "rp" and verdict["decision"] == "allow" and player_move is None
+                        and destination and destination.get("kind") == "location"
+                        and destination.get("visibility") == "public"
+                        and verdict_move in origin_entity.get("neighbors", [])):
+                    player_move = verdict_move
+                else:
+                    self.diagnostics.write("turn", "world_validation", "skipped", world=world, job=job,
+                                           validation="player_move")
             if (kind == "rp" and proposal and initiative is not None and initiative.keys() == PROPOSAL
                     and initiative.get("kind") in ("observe", "idle")
                     and initiative["visibility"] == proposal["visibility"] == "public"

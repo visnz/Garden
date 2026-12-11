@@ -1976,6 +1976,22 @@ const serverLogActions = {start: "服务启动", stop: "服务停止", character
   context_limit: "上下文超限", background_call: "后台调用", prompt_review: "提示词审查"};
 const serverLogResults = {ok: "完成", error: "失败", running: "调用中", committed: "已入档", rejected: "已拒绝", skipped: "已跳过",
   flagged: "命中注入特征"};
+const serverLogValidation = {
+  character_voice: "世界代写了角色的言行，这段描写没有入档",
+  extra_fields: "模型多带了字段，已自动忽略",
+  ambient_kind: "氛围回合的动作类型不适用，已忽略",
+  ambient: "不符合氛围回合的要求",
+  weather: "天气描写不适用，已忽略",
+  inner_voice: "心声超长或涉及他人私密，未入档",
+  agenda: "打算超长或涉及他人私密，未入档",
+  npc_suggestion: "新人物建议未通过校验",
+  proposal: "提议未通过校验",
+  character_preview: "角色提议预演未通过",
+  no_character_on_scene: "这一轮没有角色在场，所以没有角色回应",
+  characters_asleep: "在场的角色都在休息，所以没有角色回应",
+  real_disabled: "后台未开启真实调用，本轮用 Mock",
+  mock_selected: "后台档位选了 Mock",
+};
 const serverLogFieldValues = {direction: {out: "发往网关", in: "模型返回"},
   pattern: {instruction_override: "覆盖指令", role_hijack: "冒充系统角色", prompt_extraction: "套取提示词",
     credential_material: "夹带凭据", command_execution: "要求执行命令", credential_request: "索取凭据",
@@ -2008,7 +2024,10 @@ async function loadServerLog() {
       details.open = opened.has(details.dataset.logKey);
       const action = serverLogActions[entry.action] ?? entry.action;
       const result = entry.category === "model" && entry.result === "ok" ? "已返回" : serverLogResults[entry.result];
-      const title = [turnTimeFormat.format(new Date(entry.stamp)), action, entry.fields.profile, result].filter(Boolean);
+      const reason = serverLogValidation[entry.fields.validation]
+        ?? (entry.result === "error" && entry.fields.exception ? entry.fields.exception : null);
+      const title = [turnTimeFormat.format(new Date(entry.stamp)), action, entry.fields.profile, result,
+                     reason ? `（${reason}）` : null].filter(Boolean);
       details.append(element("summary", title.join(" · "), entry.result === "error" ? "pending-error" : ""));
       const fields = element("dl");
       for (const [key, name] of Object.entries(serverLogFields)) {
